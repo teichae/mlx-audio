@@ -224,11 +224,14 @@ export default function SpeechSynthesis() {
     setGenerationError(null)
     audioRef.current.pause()
 
-    const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost';
-    const API_PORT = process.env.NEXT_PUBLIC_API_PORT || '8000';
+    // Match the documented IPv4 loopback bind address. localhost can resolve
+    // to ::1 even when Uvicorn listens only on 127.0.0.1.
+    const apiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1"
+    const apiPort = process.env.NEXT_PUBLIC_API_PORT || "8000"
+    const endpoint = `${apiBaseUrl}:${apiPort}/v1/audio/speech`
 
     try {
-      const response = await fetch(`${API_BASE_URL}:${API_PORT}/v1/audio/speech`, {
+      const response = await fetch(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -280,8 +283,16 @@ export default function SpeechSynthesis() {
       audio.src = audioUrl
       if (previousUrl) URL.revokeObjectURL(previousUrl)
     } catch (error) {
-      console.error("Error generating speech:", error)
-      setGenerationError(error instanceof Error ? error.message : "Speech generation failed.")
+      // A rejected fetch has no HTTP status (server unreachable, CORS, etc.).
+      // Render the actionable error in the page rather than triggering the
+      // Next.js development error overlay via console.error.
+      if (error instanceof TypeError) {
+        setGenerationError(
+          `Cannot reach the TTS API at ${endpoint}. Check that the MLX-Audio API server is running on the configured host and port, and that the UI origin is allowed by CORS.`
+        )
+      } else {
+        setGenerationError(error instanceof Error ? error.message : "Speech generation failed.")
+      }
     } finally {
       setIsGenerating(false)
     }
