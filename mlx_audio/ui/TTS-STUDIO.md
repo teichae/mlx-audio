@@ -1,5 +1,14 @@
 # 개인용 TTS Studio
 
+## 관련 문서
+
+- [내레이션 시스템 기획서 및 로드맵](../../docs/narration/PLAN.md)
+- [REST API, CLI, Codex 활용 및 운영 가이드](../../docs/narration/USAGE.md)
+- [음성 프로필 상세 카탈로그 (12개)](../../docs/narration/VOICE-PROFILES.md)
+
+이 문서는 기존 웹 UI와 서버 API의 빠른 사용 안내입니다. 상세 API 계약,
+운영 정책, 결과물 해석 및 실제 Instruct는 위 문서를 참조하세요.
+
 ## 실행
 
 저장소 루트에서 Python 백엔드를 실행합니다. 한국어 Forced Aligner가 사용하는
