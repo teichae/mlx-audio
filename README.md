@@ -31,6 +31,19 @@
   <a href="https://trendshift.io/repositories/13625" target="_blank"><img src="https://trendshift.io/api/badge/repositories/13625" alt="Blaizzy/mlx-audio | Trendshift" width="250" height="55"></a>
 </p>
 
+## 개인용 TTS Studio / Codex 내레이션 확장
+
+이 포크는 기존 MLX-Audio 기능에 한국어 TTS Studio, 대본 자동 분할, EOS 검증,
+Voice Profile, 내레이션 Job API, SRT 및 장면별 WAV 내보내기, Codex용 CLI를 추가합니다.
+
+- [기획서 · 시스템 설계 및 로드맵](docs/narration/PLAN.md)
+- [활용 방법 · 설치, REST API, CLI, Codex 및 운영 가이드](docs/narration/USAGE.md)
+- [음성 프로필 카탈로그 · 12개 프리셋과 Instruct](docs/narration/VOICE-PROFILES.md)
+- [기존 TTS Studio 웹 UI 및 디버그 문서](mlx_audio/ui/TTS-STUDIO.md)
+
+기존 upstream 설치 및 사용법은 아래에 유지합니다. 내레이션 확장 기능의
+실제 Mac 수용 테스트 및 신규 프로필 청취 검증 상태는 기획서를 참조하세요.
+
 ## Table of Contents
 
 - [Features](#features)
