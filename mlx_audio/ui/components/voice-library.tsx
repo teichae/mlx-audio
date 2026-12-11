@@ -3,7 +3,7 @@
 import type React from "react"
 
 import { useState, useEffect } from "react"
-import { Bookmark, ChevronDown, Play } from "lucide-react"
+import { Bookmark, Play } from "lucide-react"
 
 type Voice = {
   id: string
@@ -130,21 +130,16 @@ interface VoiceLibraryProps {
 export function VoiceLibrary({
   onClose,
   onSelectVoice,
-  hideFreeTrial = false,
   initialSelectedVoice,
 }: VoiceLibraryProps) {
-  const [activeTab, setActiveTab] = useState<"library" | "my-voices">("library")
+  const [activeTab] = useState<"library" | "my-voices">("library")
   const [selectedVoice, setSelectedVoice] = useState(
     initialSelectedVoice
       ? voices.find((v) => v.name === initialSelectedVoice)?.id || "trustworthy-man"
       : "trustworthy-man",
   )
-  const [language, setLanguage] = useState("")
-  const [accent, setAccent] = useState("")
-  const [gender, setGender] = useState("")
-  const [age, setAge] = useState("")
   const [bookmarkedVoices, setBookmarkedVoices] = useState<string[]>([])
-  const [isCloneModalOpen, setIsCloneModalOpen] = useState(false)
+  const [, setIsCloneModalOpen] = useState(false)
 
   useEffect(() => {
     if (initialSelectedVoice) {
@@ -286,7 +281,7 @@ export function VoiceLibrary({
             ))
           ) : (
             <div className="py-8 text-center text-sm text-gray-500 dark:text-gray-400">
-              <p>You haven't created any custom voices yet.</p>
+              <p>You haven&apos;t created any custom voices yet.</p>
               <button
                 className="mt-4 rounded-md bg-sky-500 dark:bg-sky-600 px-4 py-2 text-sm text-white hover:bg-sky-600 dark:hover:bg-sky-700"
                 onClick={handleCreateVoice}

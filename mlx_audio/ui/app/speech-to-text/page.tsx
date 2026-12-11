@@ -29,9 +29,6 @@ export default function SpeechToTextPage() {
   const [isDragging, setIsDragging] = useState(false)
   const [maxTokens, setMaxTokens] = useState(1024)
 
-  // New state for stored transcriptions
-  const [storedTranscriptions, setStoredTranscriptions] = useState<{ id: string; data: any }[]>([])
-
   // Function to load transcriptions from localStorage
   const loadStoredTranscriptions = () => {
     const keys = Object.keys(localStorage).filter((key) => key.startsWith("mlx-audio-transcription-"))
@@ -45,7 +42,7 @@ export default function SpeechToTextPage() {
           name: data.fileName || "Unknown file",
           status: "completed" as const
         }
-      } catch (error) {
+      } catch {
         return {
           id: key.replace("mlx-audio-transcription-", ""),
           data: {},
@@ -64,7 +61,6 @@ export default function SpeechToTextPage() {
         status: t.status
       }))
     ])
-    setStoredTranscriptions(transcriptions)
   }
 
   useEffect(() => {
@@ -80,7 +76,7 @@ export default function SpeechToTextPage() {
     formData.append("temperature", "0")
     formData.append("max_tokens", maxTokens.toString())
 
-    let fileName = file.name
+    const fileName = file.name
 
     // Store audio as data URL for playback on the detail page
     const audioDataUrl = await new Promise<string>((resolve) => {
@@ -141,7 +137,7 @@ export default function SpeechToTextPage() {
           f.id === id ? { ...f, status: "completed", result: accumulatedText } : f
         )
       )
-    } catch (err) {
+    } catch {
       setFiles((prev) =>
         prev.map((f) => (f.id === id ? { ...f, status: "failed" } : f))
       )
