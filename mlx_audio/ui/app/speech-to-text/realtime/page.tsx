@@ -133,7 +133,9 @@ export default function RealtimeTranscriptionPage() {
 
       // Create audio context (browser may not support custom sample rates)
       // We'll handle resampling in the processor
-      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)()
+      const AudioContextClass = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+      if (!AudioContextClass) throw new Error("Web Audio API is not available.")
+      const audioContext = new AudioContextClass()
       audioContextRef.current = audioContext
       console.log("Audio context created with sample rate:", audioContext.sampleRate)
 
@@ -250,9 +252,9 @@ export default function RealtimeTranscriptionPage() {
         setStatus("idle")
         setIsRecording(false)
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Error starting recording:", err)
-      setError(err.message || "Failed to start recording. Please check microphone permissions.")
+      setError(err instanceof Error && err.message ? err.message : "Failed to start recording. Please check microphone permissions.")
       setStatus("error")
     }
   }
