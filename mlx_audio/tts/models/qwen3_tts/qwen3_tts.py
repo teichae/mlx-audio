@@ -872,6 +872,8 @@ class Model(nn.Module):
         generated_tokens: Optional[List[int]] = None,
         suppress_tokens: Optional[List[int]] = None,
         min_p: float = 0.0,
+        debug_eos_id: Optional[int] = None,
+        debug_step: Optional[int] = None,
     ) -> mx.array:
 
         logits = logits[:, -1, :]  # Get last position [1, vocab_size]
@@ -904,9 +906,19 @@ class Model(nn.Module):
                     logits, token_ids[None, :], penalized, axis=-1
                 )
 
+        # Trace the main talker's EOS rank before and after sampling filters.
+        # Only evaluated at sparse verbose checkpoints; no RNG calls are added.
+        if debug_eos_id is not None:
+            eos_logit = logits[0, debug_eos_id]
+            eos_rank = int(mx.sum(logits[0] > eos_logit).item()) + 1
+            eos_logit_value = float(eos_logit.item())
+
         # Greedy decoding if temperature is 0
         if temperature <= 0:
-            return mx.argmax(logits, axis=-1, keepdims=True)
+            token = mx.argmax(logits, axis=-1, keepdims=True)
+            if debug_eos_id is not None:
+                print(f"[QWEN-EOS-DEBUG] step={debug_step} eos_id={debug_eos_id} eos_rank={eos_rank} eos_logit={eos_logit_value:.4f} greedy_selected={int(token[0, 0].item())}", flush=True)
+            return token
 
         if temperature != 1.0:
             logits = logits / temperature
@@ -917,6 +929,16 @@ class Model(nn.Module):
         logits = _apply_probability_filters(logits, top_p, min_p)
 
         token = categorical_sampling(logits, 1.0)
+        if debug_eos_id is not None:
+            filtered_eos = float(logits[0, debug_eos_id].item())
+            eos_probability = float(mx.softmax(logits, axis=-1)[0, debug_eos_id].item())
+            print(
+                f"[QWEN-EOS-DEBUG] step={debug_step} eos_id={debug_eos_id} "
+                f"eos_rank={eos_rank} eos_logit={eos_logit_value:.4f} "
+                f"filtered_eos_logit={filtered_eos:.4f} eos_probability={eos_probability:.6g} "
+                f"selected={int(token[0].item())}",
+                flush=True,
+            )
         return token[:, None]
 
     def _sample_token_batch(
@@ -2400,6 +2422,8 @@ class Model(nn.Module):
                 repetition_penalty=repetition_penalty,
                 generated_tokens=(generated_token_ids if generated_token_ids else None),
                 suppress_tokens=suppress_tokens,
+                debug_eos_id=eos_token_id if verbose and step % 25 == 0 else None,
+                debug_step=step,
             )
 
             # Lazy EOS check — defer sync to batch with input_embeds eval
@@ -2752,6 +2776,8 @@ class Model(nn.Module):
                 repetition_penalty=repetition_penalty,
                 generated_tokens=(generated_token_ids if generated_token_ids else None),
                 suppress_tokens=suppress_tokens,
+                debug_eos_id=eos_token_id if verbose and step % 25 == 0 else None,
+                debug_step=step,
             )
 
             # Lazy EOS check — defer sync to batch with input_embeds eval
