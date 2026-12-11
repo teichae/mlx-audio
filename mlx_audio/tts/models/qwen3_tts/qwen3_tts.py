@@ -1201,6 +1201,7 @@ class Model(nn.Module):
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = None,
+        require_eos: bool = False,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """Generate audio from text.
@@ -1236,6 +1237,8 @@ class Model(nn.Module):
         Yields:
             GenerationResult objects with generated audio
         """
+        if require_eos and stream:
+            raise ValueError("require_eos is only supported for non-streaming generation")
         options = self._resolve_generation_options(
             temperature, max_tokens, top_k, top_p, repetition_penalty
         )
@@ -1269,6 +1272,7 @@ class Model(nn.Module):
                 verbose=verbose,
                 stream=stream,
                 streaming_interval=streaming_interval,
+                require_eos=require_eos,
             )
             return
 
@@ -1291,6 +1295,7 @@ class Model(nn.Module):
                 verbose=verbose,
                 stream=stream,
                 streaming_interval=streaming_interval,
+                require_eos=require_eos,
             )
             return
 
@@ -1325,8 +1330,12 @@ class Model(nn.Module):
                 verbose=verbose,
                 stream=stream,
                 streaming_interval=streaming_interval,
+                require_eos=require_eos,
             )
             return
+
+        if require_eos:
+            raise ValueError("require_eos requires CustomVoice, VoiceDesign or ICL cloning")
 
         if voice is not None and voice.lower() not in [
             s.lower() for s in self.supported_speakers
@@ -2166,6 +2175,7 @@ class Model(nn.Module):
         verbose: bool = False,
         stream: bool = False,
         streaming_interval: float = 2.0,
+        require_eos: bool = False,
     ) -> Generator[GenerationResult, None, None]:
         """Generate speech with the CustomVoice model using a predefined speaker.
 
@@ -2222,6 +2232,7 @@ class Model(nn.Module):
             verbose=verbose,
             stream=stream,
             streaming_interval=streaming_interval,
+            require_eos=require_eos,
         )
 
     def generate_voice_design(
@@ -2237,6 +2248,7 @@ class Model(nn.Module):
         verbose: bool = False,
         stream: bool = False,
         streaming_interval: float = 2.0,
+        require_eos: bool = False,
     ) -> Generator[GenerationResult, None, None]:
         """Generate speech with the VoiceDesign model using natural language voice description.
 
@@ -2281,6 +2293,7 @@ class Model(nn.Module):
             verbose=verbose,
             stream=stream,
             streaming_interval=streaming_interval,
+            require_eos=require_eos,
         )
 
     def _generate_icl(
@@ -2298,6 +2311,7 @@ class Model(nn.Module):
         stream: bool = False,
         streaming_interval: float = 2.0,
         streaming_context_size: int = 25,
+        require_eos: bool = False,
     ) -> Generator[GenerationResult, None, None]:
         """Generate speech using ICL (In-Context Learning) voice cloning.
 
@@ -2305,6 +2319,8 @@ class Model(nn.Module):
         encoded codes as context for generation, then prepends them to the
         generated codes for decoding.
         """
+        if require_eos and stream:
+            raise ValueError("require_eos is only supported for non-streaming generation")
         start_time = time.time()
 
         if verbose:
@@ -2564,6 +2580,15 @@ class Model(nn.Module):
                 f"elapsed_seconds={time.time() - start_time:.2f}",
                 flush=True,
             )
+        if require_eos and not reached_eos:
+            # Do not decode a runaway sequence or return it as a successful WAV.
+            from mlx_audio.tts.models.qwen3_tts.errors import GenerationLimitExceeded
+
+            generated_codes.clear()
+            generated_token_ids.clear()
+            del cache, code_cache
+            mx.clear_cache()
+            raise GenerationLimitExceeded(effective_max_tokens)
         if not generated_codes:
             mx.clear_cache()
             return
@@ -2651,11 +2676,14 @@ class Model(nn.Module):
         stream: bool = False,
         streaming_interval: float = 2.0,
         streaming_context_size: int = 25,
+        require_eos: bool = False,
     ) -> Generator[GenerationResult, None, None]:
         """Internal method for generation with instruct support."""
         if self.speech_tokenizer is None:
             raise ValueError("Speech tokenizer not loaded")
 
+        if require_eos and stream:
+            raise ValueError("require_eos is only supported for non-streaming generation")
         start_time = time.time()
 
         # Prepare inputs with instruct
@@ -2904,6 +2932,15 @@ class Model(nn.Module):
                 f"elapsed_seconds={time.time() - start_time:.2f}",
                 flush=True,
             )
+        if require_eos and not reached_eos:
+            # Do not decode a runaway sequence or return it as a successful WAV.
+            from mlx_audio.tts.models.qwen3_tts.errors import GenerationLimitExceeded
+
+            generated_codes.clear()
+            generated_token_ids.clear()
+            del cache, code_cache
+            mx.clear_cache()
+            raise GenerationLimitExceeded(effective_max_tokens)
         if not generated_codes:
             mx.clear_cache()
             return
