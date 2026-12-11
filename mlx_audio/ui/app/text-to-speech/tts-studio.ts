@@ -227,6 +227,87 @@ export function sliceWav(wav: WavInfo, start: number, end: number): Blob {
   return new Blob([header, wav.bytes.slice(offset, offset + size), new Uint8Array(size % 2)], { type: "audio/wav" })
 }
 
+// Keep speech timestamps intact; shorten only verified quiet regions outside
+// aligned speech. Existing history entries can be exported again without MLX.
+export function narrationCuts(wav: WavInfo, scenes: Scene[], trim = true): Scene[] {
+  const cuts = scenes.map((scene) => ({ ...scene }))
+  if (!trim || !cuts.length) return cuts
+  const format = new DataView(wav.fmt.buffer, wav.fmt.byteOffset, wav.fmt.byteLength)
+  const channels = format.getUint16(2, true)
+  if (format.getUint16(14, true) !== 16 || !channels || wav.blockAlign !== channels * 2) return cuts
+  const samples = new DataView(wav.bytes, wav.dataOffset, wav.dataLength)
+  const frames = wav.dataLength / wav.blockAlign
+  const frame = (seconds: number) => Math.min(frames, Math.max(0, Math.round(seconds * wav.sampleRate)))
+  const quiet = (start: number, end: number) => {
+    const first = frame(start)
+    const last = frame(end)
+    if (last <= first) return false
+    const windowFrames = Math.max(1, Math.round(wav.sampleRate * 0.02))
+    // Conservative thresholds: peak -38 dBFS and RMS -45 dBFS per 20 ms.
+    for (let i = first; i < last; i += windowFrames) {
+      const stop = Math.min(last, i + windowFrames)
+      let energy = 0
+      for (let j = i; j < stop; j++) {
+        for (let channel = 0; channel < channels; channel++) {
+          const value = samples.getInt16(j * wav.blockAlign + channel * 2, true)
+          if (Math.abs(value) > 412) return false
+          energy += value * value
+        }
+      }
+      if (Math.sqrt(energy / ((stop - i) * channels)) > 184) return false
+    }
+    return true
+  }
+  const head = 0.08
+  const tail = 0.16
+  const first = cuts[0]
+  const leading = Math.max(first.cutStart, first.start - head)
+  if (leading - first.cutStart >= 0.12 && quiet(first.cutStart, leading)) first.cutStart = leading
+  for (let i = 1; i < cuts.length; i++) {
+    const previous = cuts[i - 1]
+    const next = cuts[i]
+    const left = previous.end + tail
+    const right = next.start - head
+    // Remove only a long, quiet region between speech spans. Retain both
+    // margins and never shorten an aligned speech interval.
+    if (right - left >= 0.12 && left <= previous.cutEnd && right >= next.cutStart && quiet(left, right)) {
+      previous.cutEnd = left
+      next.cutStart = right
+    }
+  }
+  const last = cuts[cuts.length - 1]
+  const trailing = Math.min(last.cutEnd, last.end + tail)
+  if (last.cutEnd - trailing >= 0.12 && quiet(trailing, last.cutEnd)) last.cutEnd = trailing
+  return cuts
+}
+
+// Compact the original PCM samples and map subtitles to the new timeline.
+export function compactNarration(wav: WavInfo, cuts: Scene[]): { audio: Blob; scenes: Scene[]; duration: number } {
+  const frames = wav.dataLength / wav.blockAlign
+  const frame = (seconds: number) => Math.min(frames, Math.max(0, Math.round(seconds * wav.sampleRate)))
+  const ranges = cuts.map((scene) => ({ begin: frame(scene.cutStart), end: frame(scene.cutEnd) }))
+  if (ranges.some((range, i) => range.end <= range.begin || (i > 0 && range.begin < ranges[i - 1].end))) {
+    throw new Error("분할 구간이 겹치거나 비어 있습니다.")
+  }
+  const total = ranges.reduce((sum, range) => sum + range.end - range.begin, 0)
+  const bytes = new ArrayBuffer(total * wav.blockAlign)
+  const output = new Uint8Array(bytes)
+  let offset = 0
+  const scenes = cuts.map((scene, i) => {
+    const { begin, end } = ranges[i]
+    const count = end - begin
+    output.set(new Uint8Array(wav.bytes, wav.dataOffset + begin * wav.blockAlign, count * wav.blockAlign), offset * wav.blockAlign)
+    const cutStart = offset / wav.sampleRate
+    const cutEnd = (offset + count) / wav.sampleRate
+    const start = Math.max(cutStart, cutStart + scene.start - begin / wav.sampleRate)
+    const finish = Math.min(cutEnd, cutStart + scene.end - begin / wav.sampleRate)
+    offset += count
+    return { text: scene.text, start, end: finish, cutStart, cutEnd }
+  })
+  const duration = total / wav.sampleRate
+  return { audio: sliceWav({ ...wav, bytes, dataOffset: 0, dataLength: bytes.byteLength, duration }, 0, duration), scenes, duration }
+}
+
 function srtTime(seconds: number): string {
   const ms = Math.round(seconds * 1000)
   const hours = Math.floor(ms / 3600000)
@@ -306,14 +387,18 @@ export async function makeZip(files: { name: string; blob: Blob }[]): Promise<Bl
   return new Blob([...local, ...central, end], { type: "application/zip" })
 }
 
-export async function exportNarration(entry: HistoryEntry): Promise<Blob> {
+export async function exportNarration(entry: HistoryEntry, trim = true): Promise<Blob> {
   if (!entry.scenes?.length) throw new Error("먼저 음성을 정렬하세요.")
   const wav = await readWav(entry.audio)
+  const cuts = narrationCuts(wav, entry.scenes, trim)
+  const compact = compactNarration(wav, cuts)
   const files = [
-    { name: "narration.wav", blob: entry.audio },
-    { name: "narration.srt", blob: new Blob([makeSrt(entry.scenes)], { type: "text/plain;charset=utf-8" }) },
-    { name: "narration.json", blob: new Blob([JSON.stringify({ request: entry.request, language: entry.alignmentLanguage, sampleRate: wav.sampleRate, duration: wav.duration, scenes: entry.scenes }, null, 2)], { type: "application/json" }) },
-    ...entry.scenes.map((scene, index) => ({
+    { name: "narration.wav", blob: compact.audio },
+    { name: "narration.srt", blob: new Blob([makeSrt(compact.scenes)], { type: "text/plain;charset=utf-8" }) },
+    { name: "narration.json", blob: new Blob([JSON.stringify({ request: entry.request, language: entry.alignmentLanguage, sampleRate: wav.sampleRate, duration: compact.duration, originalDuration: wav.duration, trimSilence: trim, scenes: compact.scenes, originalScenes: cuts }, null, 2)], { type: "application/json" }) },
+    { name: "original.wav", blob: entry.audio },
+    { name: "original.srt", blob: new Blob([makeSrt(entry.scenes)], { type: "text/plain;charset=utf-8" }) },
+    ...cuts.map((scene, index) => ({
       name: "segments/scene_" + String(index + 1).padStart(3, "0") + ".wav",
       blob: sliceWav(wav, scene.cutStart, scene.cutEnd),
     })),
