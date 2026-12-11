@@ -238,3 +238,85 @@ function srtTime(seconds: number): string {
 export function makeSrt(scenes: Scene[]): string {
   return scenes.map((scene, i) => (i + 1) + "\n" + srtTime(scene.start) + " --> " + srtTime(scene.end) + "\n" + scene.text + "\n").join("\n")
 }
+
+
+// Stored ZIP (no compression): WAV is already binary and avoiding a library
+// keeps the Studio dependency list unchanged.
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+export async function makeZip(files: { name: string; blob: Blob }[]): Promise<Blob> {
+  if (files.length > 65535) throw new Error("ZIP에 너무 많은 파일이 있습니다.")
+  const encoder = new TextEncoder()
+  const local: BlobPart[] = []
+  const central: BlobPart[] = []
+  let offset = 0
+  let centralSize = 0
+  for (const file of files) {
+    const name = encoder.encode(file.name)
+    const bytes = new Uint8Array(await file.blob.arrayBuffer())
+    if (bytes.length > 0xffffffff || name.length > 65535 || offset + bytes.length + 30 + name.length > 0xffffffff) {
+      throw new Error("ZIP 파일이 너무 큽니다.")
+    }
+    const checksum = crc32(bytes)
+    const header = new ArrayBuffer(30 + name.length)
+    const h = new DataView(header)
+    h.setUint32(0, 0x04034b50, true)
+    h.setUint16(4, 20, true)
+    h.setUint16(6, 0x0800, true)
+    h.setUint16(12, 33, true) // 1980-01-01 DOS date
+    h.setUint32(14, checksum, true)
+    h.setUint32(18, bytes.length, true)
+    h.setUint32(22, bytes.length, true)
+    h.setUint16(26, name.length, true)
+    new Uint8Array(header, 30).set(name)
+    local.push(header, bytes)
+
+    const directory = new ArrayBuffer(46 + name.length)
+    const d = new DataView(directory)
+    d.setUint32(0, 0x02014b50, true)
+    d.setUint16(4, 20, true)
+    d.setUint16(6, 20, true)
+    d.setUint16(8, 0x0800, true)
+    d.setUint16(14, 33, true)
+    d.setUint32(16, checksum, true)
+    d.setUint32(20, bytes.length, true)
+    d.setUint32(24, bytes.length, true)
+    d.setUint16(28, name.length, true)
+    d.setUint32(42, offset, true)
+    new Uint8Array(directory, 46).set(name)
+    central.push(directory)
+    offset += header.byteLength + bytes.length
+    centralSize += directory.byteLength
+  }
+  if (offset + centralSize + 22 > 0xffffffff) throw new Error("ZIP 파일이 너무 큽니다.")
+  const end = new ArrayBuffer(22)
+  const e = new DataView(end)
+  e.setUint32(0, 0x06054b50, true)
+  e.setUint16(8, files.length, true)
+  e.setUint16(10, files.length, true)
+  e.setUint32(12, centralSize, true)
+  e.setUint32(16, offset, true)
+  return new Blob([...local, ...central, end], { type: "application/zip" })
+}
+
+export async function exportNarration(entry: HistoryEntry): Promise<Blob> {
+  if (!entry.scenes?.length) throw new Error("먼저 음성을 정렬하세요.")
+  const wav = await readWav(entry.audio)
+  const files = [
+    { name: "narration.wav", blob: entry.audio },
+    { name: "narration.srt", blob: new Blob([makeSrt(entry.scenes)], { type: "text/plain;charset=utf-8" }) },
+    { name: "narration.json", blob: new Blob([JSON.stringify({ request: entry.request, language: entry.alignmentLanguage, sampleRate: wav.sampleRate, duration: wav.duration, scenes: entry.scenes }, null, 2)], { type: "application/json" }) },
+    ...entry.scenes.map((scene, index) => ({
+      name: "segments/scene_" + String(index + 1).padStart(3, "0") + ".wav",
+      blob: sliceWav(wav, scene.cutStart, scene.cutEnd),
+    })),
+  ]
+  return makeZip(files)
+}
