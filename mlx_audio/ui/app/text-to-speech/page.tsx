@@ -50,6 +50,20 @@ function RangeInput({
 // The language and speaker IDs below match the published Qwen3-TTS
 // CustomVoice configuration. Other TTS families use their own IDs.
 const QWEN_CUSTOM_VOICE = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
+const QWEN_STYLE_VOICE = "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
+
+function isQwenCustomVoice(model: string): boolean {
+  return model === QWEN_CUSTOM_VOICE || model === QWEN_STYLE_VOICE
+}
+
+const STYLE_PRESETS = [
+  { label: "Natural (default)", value: "" },
+  { label: "Friendly game reviewer", value: "Speak in a friendly conversational tone, with clear pronunciation, natural intonation and a slightly brisk pace. Sound like a gaming YouTuber talking directly to viewers, without exaggerated advertising." },
+  { label: "Energetic shorts", value: "Speak with bright, lively energy, expressive intonation and a brisk but clearly articulated pace. Sound excited without shouting." },
+  { label: "Calm professional review", value: "Speak calmly and confidently, with clear pronunciation, measured pacing and natural pauses. Sound like a knowledgeable game reviewer." },
+  { label: "Warm and cheerful", value: "Speak in a warm, cheerful, approachable tone with gentle enthusiasm and natural conversational rhythm." },
+  { label: "Dramatic trailer", value: "Use a dramatic, suspenseful delivery with deliberate pauses and expressive emphasis on important words, without shouting." },
+]
 const QWEN_LANGUAGES = [
   { code: "korean", label: "한국어 (Korean)" },
   { code: "english", label: "English" },
@@ -82,7 +96,7 @@ const QWEN_NATIVE_DEFAULTS: Record<string, string> = {
 }
 
 function defaultVoice(model: string, language: string): string {
-  if (model === QWEN_CUSTOM_VOICE) return QWEN_NATIVE_DEFAULTS[language] || "sohee"
+  if (isQwenCustomVoice(model)) return QWEN_NATIVE_DEFAULTS[language] || "sohee"
   if (model.toLowerCase().includes("kokoro")) {
     return language === "z" ? "zf_xiaobei" : language === "b" ? "bf_emma" : "af_heart"
   }
@@ -94,6 +108,7 @@ export default function SpeechSynthesis() {
   const [isPlaying, setIsPlaying] = useState(false)
   const [isGenerating, setIsGenerating] = useState(false)
   const [speed, setSpeed] = useState(1)
+  const [instruct, setInstruct] = useState("")
   const [pitch, setPitch] = useState(0)
   const [volume, setVolume] = useState(1)
   const [currentTime, setCurrentTime] = useState("00:00")
@@ -165,7 +180,8 @@ export default function SpeechSynthesis() {
   // Get the current full model name
   const model = getFullModelName()
 
-  const isQwen = baseModel === QWEN_CUSTOM_VOICE
+  const isQwen = isQwenCustomVoice(baseModel)
+  const supportsInstruct = baseModel === QWEN_STYLE_VOICE
   const isKokoro = model.toLowerCase().includes("kokoro")
   const languages = isQwen ? QWEN_LANGUAGES : KOKORO_LANGUAGES
   const kokoroVoices: Record<string, { code: string; label: string }[]> = {
@@ -190,7 +206,9 @@ export default function SpeechSynthesis() {
 
   const handleModelChange = (newModel: string) => {
     setBaseModel(newModel)
-    const language = newModel === QWEN_CUSTOM_VOICE ? "korean" : "a"
+    // Preserve the selected language and speaker when switching between Qwen sizes.
+    if (isQwenCustomVoice(baseModel) && isQwenCustomVoice(newModel)) return
+    const language = isQwenCustomVoice(newModel) ? "korean" : "a"
     setLangCode(language)
     setSelectedVoice(defaultVoice(newModel, language))
     // Set default quantization based on available options
@@ -242,6 +260,7 @@ export default function SpeechSynthesis() {
           voice: selectedVoice,
           ...(isQwen ? {} : { speed }),
           ...(isKokoro || isQwen ? { lang_code: langCode } : {}),
+          ...(supportsInstruct && instruct.trim() ? { instruct: instruct.trim() } : {}),
           response_format: "wav",
         }),
       })
@@ -450,6 +469,7 @@ export default function SpeechSynthesis() {
                       <option value="mlx-community/Kokoro-82M-bf16">Kokoro</option>
                       <option value="mlx-community/Spark-TTS-0.5B-bf16">SparkTTS</option>
                       <option value={QWEN_CUSTOM_VOICE}>Qwen3-TTS 0.6B (8-bit)</option>
+                      <option value={QWEN_STYLE_VOICE}>Qwen3-TTS 1.7B (8-bit, Style)</option>
                     </select>
                     <ChevronDown className="absolute right-2 top-2 h-4 w-4 pointer-events-none" />
                   </div>
@@ -487,9 +507,48 @@ export default function SpeechSynthesis() {
 
 
               {isQwen ? (
-                <p className="text-xs text-gray-500 dark:text-gray-400">
-                  Qwen3-TTS uses a preset speaker. Speed, pitch and volume controls are not available for this model.
-                </p>
+                <div className="space-y-4">
+                  {supportsInstruct ? (
+                    <div className="space-y-2">
+                      <label htmlFor="style-preset" className="block text-sm font-medium">Speaking Style</label>
+                      <select
+                        id="style-preset"
+                        className="w-full rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-2 text-sm"
+                        value={STYLE_PRESETS.some((preset) => preset.value === instruct) ? instruct : "__custom__"}
+                        onChange={(e) => {
+                          if (e.target.value === "__custom__") return
+                          setInstruct(e.target.value)
+                        }}
+                      >
+                        {STYLE_PRESETS.map((preset) => (
+                          <option key={preset.label} value={preset.value}>{preset.label}</option>
+                        ))}
+                        {!STYLE_PRESETS.some((preset) => preset.value === instruct) && (
+                          <option value="__custom__">Custom instruction</option>
+                        )}
+                      </select>
+                      <label htmlFor="speech-instruct" className="block text-sm font-medium">Instruct (optional)</label>
+                      <textarea
+                        id="speech-instruct"
+                        rows={5}
+                        className="w-full rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-2 text-sm focus:border-blue-500 focus:outline-none"
+                        value={instruct}
+                        onChange={(e) => setInstruct(e.target.value)}
+                        placeholder="e.g. Speak cheerfully, with clear pronunciation and a slightly brisk pace."
+                      />
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        Describe emotion, tone, pacing or emphasis in natural language. The selected speaker stays the same, but delivery can vary. Leave blank for the model default.
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      The 0.6B model does not support style instructions. Select Qwen3-TTS 1.7B (8-bit, Style) to customize delivery.
+                    </p>
+                  )}
+                  <p className="text-xs text-gray-500 dark:text-gray-400">
+                    Qwen3-TTS uses a preset speaker. Numeric speed, pitch and volume controls are not available for this model.
+                  </p>
+                </div>
               ) : (
               <>
               <div className="mb-6">
