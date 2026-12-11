@@ -28,9 +28,10 @@ def main():
     group.add_argument("--job-id", help="Resume polling/downloading an existing job")
     parser.add_argument("--profile", default="gaming-sohee")
     parser.add_argument("--project-name", default="narration")
-    parser.add_argument("--chunk-lines", type=int, default=2)
-    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--chunk-lines", type=int, help="Override profile chunk size")
+    parser.add_argument("--max-tokens", type=int, help="Override profile token limit")
     parser.add_argument("--max-retries", type=int, default=2)
+    parser.add_argument("--alignment-language", default="korean")
     parser.add_argument("--no-align", action="store_true")
     parser.add_argument("--no-trim", action="store_true")
     parser.add_argument("--verbose", action="store_true")
@@ -50,6 +51,7 @@ def main():
                 "max_tokens": args.max_tokens,
                 "max_retries": args.max_retries,
                 "auto_align": not args.no_align,
+                "alignment_language": args.alignment_language,
                 "trim_silence": not args.no_trim,
                 "export_srt": not args.no_align,
                 "export_segments": not args.no_align,
