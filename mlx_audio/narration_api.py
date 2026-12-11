@@ -193,7 +193,7 @@ class NarrationService:
         state = dict(job_id=job_id, project_name=request.project_name, status="queued",
                      phase="queued", created_at=time.time(), total_groups=len(groups),
                      completed_groups=0, generated_chunks=0, total_scenes=len(scenes),
-                     aligned_chunks=0, attempts=0, error=None,
+                     aligned_chunks=0, attempts=0, error=None, result_available=False,
                      status_url=f"/v1/audio/narrations/{job_id}",
                      result_url=f"/v1/audio/narrations/{job_id}/result",
                      download_url=f"/v1/audio/narrations/{job_id}/download")
@@ -348,7 +348,8 @@ class NarrationService:
     async def result(self, job_id: str) -> dict:
         state = await self.status(job_id)
         directory = self.job_dir(job_id)
-        if state["status"] not in TERMINAL or not (directory / "narration.json").is_file():
+        if (state["status"] not in TERMINAL or not state.get("result_available")
+                or not (directory / "narration.json").is_file() or not (directory / "result.zip").is_file()):
             raise HTTPException(409, detail={"message": "Result is not available", "status": state["status"]})
         result = json.loads((directory / "narration.json").read_text(encoding="utf-8"))
         result["download_url"] = state["download_url"]
