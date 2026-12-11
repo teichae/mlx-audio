@@ -5,6 +5,11 @@ import type React from "react"
 import { useState, useRef, useEffect } from "react"
 import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } from "lucide-react"
 import { LayoutWrapper } from "@/components/layout-wrapper"
+import {
+  alignScenes, deleteHistory, downloadBlob, listHistory, makeSrt,
+  readWav, requestAlignment, saveHistory, sliceWav, splitScript,
+  type HistoryEntry, type SpeechRequestPayload,
+} from "./tts-studio"
 
 // Custom range input component with colored progress
 function RangeInput({
@@ -116,21 +121,6 @@ function restoreAdvancedSettings(raw: string | null): AdvancedSettings {
   }
 }
 
-type SpeechRequestPayload = {
-  model: string
-  input: string
-  voice: string
-  speed?: number
-  lang_code?: string
-  instruct?: string
-  seed?: number
-  temperature?: number
-  top_p?: number
-  top_k?: number
-  repetition_penalty?: number
-  response_format: "wav"
-}
-
 const QWEN_LANGUAGES = [
   { code: "korean", label: "한국어" },
   { code: "english", label: "영어" },
@@ -181,6 +171,16 @@ export default function SpeechSynthesis() {
   // Snapshot the actual successful request, not the currently edited form.
   // This is also the metadata that a future history entry can retain.
   const [lastRequest, setLastRequest] = useState<SpeechRequestPayload | null>(null)
+  const [history, setHistory] = useState<HistoryEntry[]>([])
+  const [historyLoading, setHistoryLoading] = useState(true)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [currentEntry, setCurrentEntry] = useState<HistoryEntry | null>(null)
+  const [favoritesOnly, setFavoritesOnly] = useState(false)
+  const [autoAlign, setAutoAlign] = useState(false)
+  const [alignmentLanguage, setAlignmentLanguage] = useState("korean")
+  const [isAligning, setIsAligning] = useState(false)
+  const [alignmentError, setAlignmentError] = useState<string | null>(null)
+  const busy = isGenerating || isAligning
   const [pitch, setPitch] = useState(0)
   const [volume, setVolume] = useState(1)
   const [currentTime, setCurrentTime] = useState("00:00")
@@ -262,6 +262,142 @@ export default function SpeechSynthesis() {
   const voices = isQwen ? QWEN_VOICES : (kokoroVoices[langCode] || AM_VOICES)
   const invalidSeed = isQwen && !advanced.randomSeed && parseSeed(advanced.seed) === null
   const lastSeed = lastRequest?.seed
+  const apiBase = (process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1") + ":" + (process.env.NEXT_PUBLIC_API_PORT || "8000")
+
+  useEffect(() => {
+    let active = true
+    listHistory().then((entries) => {
+      if (active) setHistory(entries)
+    }).catch((error: unknown) => {
+      if (active) setHistoryError(error instanceof Error ? error.message : "생성 이력을 불러오지 못했습니다.")
+    }).finally(() => {
+      if (active) setHistoryLoading(false)
+    })
+    return () => { active = false }
+  }, [])
+
+  const persistEntry = async (entry: HistoryEntry) => {
+    try {
+      await saveHistory(entry)
+      setHistory((items) => [entry, ...items.filter((item) => item.id !== entry.id)].sort((a, b) => b.createdAt - a.createdAt))
+      setHistoryError(null)
+    } catch (error) {
+      setHistoryError("생성 이력을 저장하지 못했습니다. 브라우저 저장 공간을 확인하세요. " + (error instanceof Error ? error.message : ""))
+    }
+  }
+
+  const restoreRequest = (entry: HistoryEntry) => {
+    const request = entry.request
+    const quantized = request.model.match(/^(.*)-MLX-(\d+bit)$/)
+    setBaseModel(quantized ? quantized[1] : request.model)
+    setQuantization(quantized ? quantized[2] : "none")
+    setText(request.input)
+    setLangCode(request.lang_code ?? "a")
+    setSelectedVoice(request.voice ?? defaultVoice(request.model, request.lang_code ?? "a"))
+    setSpeed(request.speed ?? 1)
+    setInstruct(request.instruct ?? "")
+    setAdvanced({
+      randomSeed: request.seed === undefined,
+      seed: String(request.seed ?? 42),
+      useModelDefaults: request.temperature === undefined && request.top_p === undefined && request.top_k === undefined && request.repetition_penalty === undefined,
+      temperature: request.temperature ?? 0.7,
+      topP: request.top_p ?? 0.95,
+      topK: request.top_k ?? 40,
+      repetitionPenalty: request.repetition_penalty ?? 1,
+    })
+    setActiveTab("settings")
+  }
+
+  const openEntry = (entry: HistoryEntry, autoplay = false) => {
+    const audio = audioRef.current
+    if (!audio) return
+    audio.pause()
+    const previousUrl = audioUrlRef.current
+    const url = URL.createObjectURL(entry.audio)
+    audioUrlRef.current = url
+    setCurrentEntry(entry)
+    setLastRequest(entry.request)
+    setHasAudio(true)
+    setLiked(null)
+    setIsPlaying(false)
+    setDuration("00:00")
+    setCurrentTime("00:00")
+    setAlignmentError(null)
+    audio.onloadedmetadata = () => {
+      setDuration(formatTime(Math.floor(audio.duration || 0)))
+      if (autoplay) void audio.play().catch(() => setIsPlaying(false))
+    }
+    audio.onplay = () => setIsPlaying(true)
+    audio.onpause = () => setIsPlaying(false)
+    audio.ontimeupdate = () => setCurrentTime(formatTime(Math.floor(audio.currentTime || 0)))
+    audio.onended = () => setIsPlaying(false)
+    audio.onerror = () => {
+      setIsPlaying(false)
+      setGenerationError("저장된 음성 파일을 읽을 수 없습니다.")
+    }
+    audio.src = url
+    if (previousUrl) URL.revokeObjectURL(previousUrl)
+  }
+
+  const alignEntry = async (entry: HistoryEntry) => {
+    setIsAligning(true)
+    setAlignmentError(null)
+    try {
+      const wav = await readWav(entry.audio)
+      if (wav.duration > 300) throw new Error("5분을 초과하는 음성은 나누어 생성해 주세요.")
+      const parts = splitScript(entry.request.input)
+      const words = await requestAlignment(apiBase, entry.audio, parts.join("\n"), alignmentLanguage)
+      const scenes = alignScenes(parts, words, wav.duration)
+      const updated = { ...entry, scenes, alignmentLanguage }
+      setCurrentEntry(updated)
+      await persistEntry(updated)
+    } catch (error) {
+      setAlignmentError(error instanceof Error ? error.message : "음성 정렬에 실패했습니다.")
+    } finally {
+      setIsAligning(false)
+    }
+  }
+
+  const exportScene = async (entry: HistoryEntry, index: number) => {
+    try {
+      const scene = entry.scenes?.[index]
+      if (!scene) return
+      const wav = await readWav(entry.audio)
+      downloadBlob(sliceWav(wav, scene.cutStart, scene.cutEnd), "scene_" + String(index + 1).padStart(3, "0") + ".wav")
+    } catch (error) {
+      setAlignmentError(error instanceof Error ? error.message : "장면 음성을 내보내지 못했습니다.")
+    }
+  }
+
+  const toggleFavorite = async (entry: HistoryEntry) => {
+    const updated = { ...entry, favorite: !entry.favorite }
+    await persistEntry(updated)
+    setCurrentEntry((current) => current?.id === entry.id ? updated : current)
+  }
+
+  const removeEntry = async (entry: HistoryEntry) => {
+    if (!window.confirm("이 생성 이력을 삭제할까요?")) return
+    try {
+      await deleteHistory(entry.id)
+      setHistory((items) => items.filter((item) => item.id !== entry.id))
+      if (currentEntry?.id === entry.id) {
+        const audio = audioRef.current
+        audio?.pause()
+        if (audio) { audio.removeAttribute("src"); audio.load() }
+        if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current)
+        audioUrlRef.current = null
+        setCurrentEntry(null)
+        setLastRequest(null)
+        setHasAudio(false)
+        setIsPlaying(false)
+        setDuration("00:00")
+        setCurrentTime("00:00")
+      }
+      setHistoryError(null)
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : "생성 이력을 삭제하지 못했습니다.")
+    }
+  }
 
   useEffect(() => {
     try {
@@ -323,7 +459,7 @@ export default function SpeechSynthesis() {
   }
 
   const handlePlayPause = () => {
-    if (isGenerating) return
+    if (busy) return
     const audio = audioRef.current
     if (!audio || !audioUrlRef.current) {
       void handleGenerate()
@@ -337,7 +473,7 @@ export default function SpeechSynthesis() {
   }
 
   const handleGenerate = async () => {
-    if (!audioRef.current || isGenerating || !text.trim()) return
+    if (!audioRef.current || busy || !text.trim()) return
     const fixedSeed = parseSeed(advanced.seed)
     if (isQwen && !advanced.randomSeed && fixedSeed === null) {
       setGenerationError("시드는 0~4,294,967,295 사이의 정수여야 합니다.")
@@ -347,11 +483,8 @@ export default function SpeechSynthesis() {
     setGenerationError(null)
     audioRef.current.pause()
 
-    // Match the documented IPv4 loopback bind address. localhost can resolve
-    // to ::1 even when Uvicorn listens only on 127.0.0.1.
-    const apiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1"
-    const apiPort = process.env.NEXT_PUBLIC_API_PORT || "8000"
-    const endpoint = `${apiBaseUrl}:${apiPort}/v1/audio/speech`
+    const endpoint = apiBase + "/v1/audio/speech"
+    const startedAt = performance.now()
 
     try {
       // Random mode generates a concrete seed on the client so the exact
@@ -388,37 +521,17 @@ export default function SpeechSynthesis() {
 
       const blob = await response.blob()
       if (!blob.size) throw new Error("서버에서 빈 음성 파일을 반환했습니다.")
-      const audio = audioRef.current
-      if (!audio) return
-      const audioUrl = URL.createObjectURL(blob)
-      const previousUrl = audioUrlRef.current
-      audioUrlRef.current = audioUrl
-      setHasAudio(true)
-      setLastRequest(payload)
-      setLiked(null)
-      setDuration("00:00")
-      setCurrentTime("00:00")
-
-      audio.onloadedmetadata = () => {
-        setDuration(formatTime(Math.floor(audio.duration || 0)))
-        setCurrentTime("00:00")
-        void audio.play().catch(() => {
-          // Autoplay may be blocked; the generated file remains available.
-          setIsPlaying(false)
-        })
+      const entry: HistoryEntry = {
+        id: crypto.randomUUID(),
+        createdAt: Date.now(),
+        elapsedMs: Math.round(performance.now() - startedAt),
+        request: payload,
+        audio: blob,
+        favorite: false,
       }
-      audio.onplay = () => setIsPlaying(true)
-      audio.onpause = () => setIsPlaying(false)
-      audio.ontimeupdate = () => {
-        setCurrentTime(formatTime(Math.floor(audio.currentTime || 0)))
-      }
-      audio.onended = () => setIsPlaying(false)
-      audio.onerror = () => {
-        setIsPlaying(false)
-        setGenerationError("생성된 음성 파일을 읽을 수 없습니다.")
-      }
-      audio.src = audioUrl
-      if (previousUrl) URL.revokeObjectURL(previousUrl)
+      openEntry(entry, !autoAlign)
+      await persistEntry(entry)
+      if (autoAlign) await alignEntry(entry)
     } catch (error) {
       // A rejected fetch has no HTTP status (server unreachable, CORS, etc.).
       // Render the actionable error in the page rather than triggering the
@@ -530,12 +643,12 @@ export default function SpeechSynthesis() {
               <button
                 className={`rounded-md bg-sky-500 dark:bg-sky-600 px-3 py-1 text-sm text-white flex items-center hover:bg-sky-600 dark:hover:bg-sky-700 ${isGenerating ? "animate-pulse" : ""}`}
                 onClick={handleGenerate}
-                disabled={isGenerating || !text.trim() || invalidSeed}
+                disabled={busy || !text.trim() || invalidSeed}
               >
-                {isGenerating ? (
+                {busy ? (
                   <>
                     <RefreshCw className="h-4 w-4 mr-1 animate-spin" />
-                    생성 중...
+                    {isAligning ? "음성 정렬 중..." : "생성 중..."}
                   </>
                 ) : (
                   <>
@@ -546,6 +659,47 @@ export default function SpeechSynthesis() {
               </button>
             </div>
           </div>
+          <div className="mt-5 rounded-md border border-gray-200 dark:border-gray-700 p-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-medium">자동 음성 분할 및 자막</h2>
+              <label className="flex items-center gap-2 text-xs">
+                <input type="checkbox" checked={autoAlign} disabled={busy} onChange={(e) => setAutoAlign(e.target.checked)} />
+                생성 후 자동 정렬
+              </label>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-gray-400">장면별 대본을 한 줄씩 입력하면 전체 음성을 생성한 뒤 줄바꿈 기준으로 분할합니다. 한 줄이면 문장 부호와 공백을 기준으로 분할합니다. 한국어 정렬에는 soynlp가 필요합니다. 최대 5분.</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor="alignment-language" className="text-xs">정렬 언어</label>
+              <select id="alignment-language" value={alignmentLanguage} disabled={busy} onChange={(e) => setAlignmentLanguage(e.target.value)} className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs">
+                {QWEN_LANGUAGES.filter((lang) => lang.code !== "auto" && lang.code !== "japanese").map((lang) => <option key={lang.code} value={lang.code}>{lang.label}</option>)}
+              </select>
+              <button type="button" disabled={busy || !currentEntry} className="rounded bg-sky-600 px-2 py-1 text-xs text-white disabled:opacity-50" onClick={() => { if (currentEntry) void alignEntry(currentEntry) }}>
+                {isAligning ? "정렬 중..." : "현재 음성 정렬"}
+              </button>
+            </div>
+            {alignmentError && <p role="alert" className="break-words text-xs text-red-600 dark:text-red-400">{alignmentError}</p>}
+            {currentEntry?.scenes && (
+              <>
+                <p className="text-xs text-gray-500 dark:text-gray-400">정렬된 장면 {currentEntry.scenes.length}개 · 발화 누락이나 오발음은 직접 확인해 주세요.</p>
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => downloadBlob(new Blob([makeSrt(currentEntry.scenes ?? [])], { type: "text/plain;charset=utf-8" }), "narration.srt")}>SRT 다운로드</button>
+                  <button type="button" className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => downloadBlob(new Blob([JSON.stringify({ request: currentEntry.request, language: currentEntry.alignmentLanguage, scenes: currentEntry.scenes }, null, 2)], { type: "application/json" }), "narration.json")}>타임스탬프 JSON</button>
+                </div>
+                <div className="space-y-2">
+                  {currentEntry.scenes.map((scene, index) => (
+                    <div key={index} className="flex items-start gap-2 border-t border-gray-200 dark:border-gray-700 pt-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-mono text-gray-500">장면 {index + 1} · {scene.start.toFixed(2)} ~ {scene.end.toFixed(2)}초</p>
+                        <p className="break-words text-sm">{scene.text}</p>
+                      </div>
+                      <button type="button" className="shrink-0 rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => void exportScene(currentEntry, index)}>WAV</button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+          {historyError && <p role="alert" className="mt-3 break-words text-xs text-red-600 dark:text-red-400">{historyError}</p>}
           {generationError && (
             <p role="alert" className="mt-3 break-words text-sm text-red-600 dark:text-red-400">
               {generationError}
@@ -878,8 +1032,35 @@ export default function SpeechSynthesis() {
               )}
             </>
           ) : (
-            <div className="py-4 text-center text-sm text-gray-500 dark:text-gray-400">
-              <p>생성 이력 기능은 아직 구현되지 않았습니다.</p>
+            <div className="space-y-3">
+              <label className="flex items-center gap-2 text-xs">
+                <input type="checkbox" checked={favoritesOnly} onChange={(e) => setFavoritesOnly(e.target.checked)} />
+                즐겨찾기만 보기
+              </label>
+              {historyLoading && <p className="text-xs text-gray-500">생성 이력을 불러오는 중...</p>}
+              {!historyLoading && !history.filter((entry) => !favoritesOnly || entry.favorite).length && (
+                <p className="py-4 text-center text-sm text-gray-500">저장된 생성 이력이 없습니다.</p>
+              )}
+              {history.filter((entry) => !favoritesOnly || entry.favorite).map((entry) => (
+                <div key={entry.id} className="space-y-2 rounded-md border border-gray-200 dark:border-gray-700 p-2">
+                  <p className="text-xs text-gray-500">{new Date(entry.createdAt).toLocaleString("ko-KR")} · {(entry.elapsedMs / 1000).toFixed(1)}초 소요</p>
+                  <p className="break-words text-sm">{entry.request.input.slice(0, 120)}{entry.request.input.length > 120 ? "..." : ""}</p>
+                  <p className="break-all text-xs text-gray-500">{entry.request.model.split("/").pop()} · {entry.request.voice ?? "참조 음성"} · 시드 {entry.request.seed ?? "미지정"}</p>
+                  {entry.scenes && <p className="text-xs text-sky-600 dark:text-sky-400">정렬 완료 · 장면 {entry.scenes.length}개</p>}
+                  <div className="flex flex-wrap gap-1 text-xs">
+                    <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => openEntry(entry, true)}>재생</button>
+                    <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => restoreRequest(entry)}>설정 복원</button>
+                    <button type="button" className="rounded border px-2 py-1" onClick={() => downloadBlob(entry.audio, "speech_" + entry.id + ".wav")}>WAV</button>
+                    <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => void toggleFavorite(entry)}>{entry.favorite ? "★ 즐겨찾기" : "☆ 즐겨찾기"}</button>
+                    <button type="button" disabled={busy} className="rounded border px-2 py-1 text-red-600 disabled:opacity-50" onClick={() => void removeEntry(entry)}>삭제</button>
+                  </div>
+                  <details className="text-xs">
+                    <summary className="cursor-pointer text-gray-500">생성 요청 상세</summary>
+                    <pre className="mt-1 whitespace-pre-wrap break-all">{JSON.stringify(entry.request, null, 2)}</pre>
+                  </details>
+                </div>
+              ))}
+              <p className="text-xs text-gray-500">현재 브라우저에 저장됩니다. 브라우저 데이터 삭제 시 이력도 삭제될 수 있습니다.</p>
             </div>
           )}
         </div>
@@ -891,7 +1072,7 @@ export default function SpeechSynthesis() {
           <button
             className="flex h-14 w-14 items-center justify-center rounded-full bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 ml-4"
             onClick={handlePlayPause}
-            disabled={isGenerating}
+            disabled={busy}
             aria-label={isPlaying ? "일시 정지" : "음성 재생"}
           >
             {isPlaying ? <Pause className="h-6 w-6" /> : <Play className="h-6 w-6" />}
