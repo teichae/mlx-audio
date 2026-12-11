@@ -66,6 +66,19 @@ from mlx_audio.tts.continuous import TTSBatchItem, TTSBatchOptions
 from mlx_audio.utils import load_model, promote_bfloat16_audio, resample_audio
 
 
+def _studio_debug(event: str, request_id: str, **fields: Any) -> None:
+    """Opt-in structured diagnostics for local TTS/STT requests."""
+    print(
+        "[MLX-AUDIO-DEBUG] "
+        + json.dumps(
+            {"event": event, "request_id": request_id, **fields},
+            ensure_ascii=False,
+            default=str,
+        ),
+        flush=True,
+    )
+
+
 def sanitize_for_json(obj: Any) -> Any:
     """Recursively sanitize NaN, Infinity, and -Infinity values for JSON serialization."""
     # Handle dataclasses
@@ -132,6 +145,7 @@ def setup_cors(app: FastAPI, allowed_origins: List[str]):
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-MLX-Request-ID"],
     )
 
 
@@ -332,6 +346,17 @@ def _default_stt_max_tokens(signature: inspect.Signature) -> int:
 class STTExecutionAdapter(BaseModelExecutionAdapter):
     def run_serial(self, request: InferenceRequest) -> None:
         payload: TranscriptionTaskPayload = request.payload
+        started = time.perf_counter()
+        if payload.request.verbose:
+            _studio_debug(
+                "stt.start", request.request_id,
+                model=request.model_name, language=payload.request.language,
+                frames=payload.audio.shape[0], shape=list(payload.audio.shape),
+                sample_rate=payload.sample_rate,
+                duration_seconds=payload.audio.shape[0] / payload.sample_rate,
+                text_chars=len(payload.request.text or ""),
+                text_preview=(payload.request.text or "")[:200],
+            )
         tmp_path = f"/tmp/{time.time()}_{request.request_id}.wav"
 
         with ExitStack() as stack:
@@ -385,6 +410,21 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
                         }
                     request.emit_data(json.dumps(sanitize_for_json(chunk_data)) + "\n")
             elif not request.cancel_event.is_set():
+                if payload.request.verbose:
+                    items = getattr(result, "items", None)
+                    if isinstance(items, list):
+                        _studio_debug(
+                            "stt.alignment", request.request_id,
+                            elapsed_seconds=round(time.perf_counter() - started, 3),
+                            item_count=len(items),
+                            zero_duration_count=sum(
+                                item.end_time <= item.start_time for item in items
+                            ),
+                            first_items=[sanitize_for_json(item) for item in items[:5]],
+                            last_items=[sanitize_for_json(item) for item in items[-5:]],
+                        )
+                    else:
+                        _studio_debug("stt.result", request.request_id, elapsed_seconds=round(time.perf_counter() - started, 3))
                 request.emit_data(json.dumps(sanitize_for_json(result)) + "\n")
 
         request.emit_done()
@@ -716,12 +756,21 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             sample_rate,
             format=speech_request.response_format,
         )
-        request.emit_data(buffer.getvalue())
+        encoded = buffer.getvalue()
+        if speech_request.verbose:
+            _studio_debug(
+                "tts.encoded", request.request_id,
+                format=speech_request.response_format, bytes=len(encoded),
+                sample_rate=sample_rate,
+            )
+        request.emit_data(encoded)
 
     def run_serial(self, request: InferenceRequest) -> None:
         payload: SpeechTaskPayload = request.payload
         speech_request = payload.request
         model = self._get_model_for_request(request)
+        started = time.perf_counter()
+        debug = speech_request.verbose
 
         ref_audio = speech_request.ref_audio
         if ref_audio and isinstance(ref_audio, str):
@@ -768,6 +817,22 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
                 _model_seed_kwargs(inspect.signature(generate), seed)
             )
 
+        if debug:
+            _studio_debug(
+                "tts.start", request.request_id,
+                model=request.model_name, voice=speech_request.voice,
+                language=speech_request.lang_code, seed=seed,
+                text_chars=len(speech_request.input), text_preview=speech_request.input[:300],
+                instruct_chars=len(speech_request.instruct or ""),
+                reference_text_chars=len(speech_request.ref_text or ""),
+                reference_shape=list(ref_audio.shape) if hasattr(ref_audio, "shape") else None,
+                reference_present=ref_audio is not None,
+                max_tokens=generate_kwargs.get("max_tokens"),
+                temperature=generate_kwargs.get("temperature"),
+                top_p=generate_kwargs.get("top_p"), top_k=generate_kwargs.get("top_k"),
+                repetition_penalty=generate_kwargs.get("repetition_penalty"),
+            )
+
         with _request_rng(seed), ExitStack() as stack:
             results = iter(generate(speech_request.input, **generate_kwargs))
             if seed is not None and callable(close := getattr(results, "close", None)):
@@ -775,6 +840,20 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             for result in results:
                 if request.cancel_event.is_set():
                     break
+
+                if debug:
+                    _studio_debug(
+                        "tts.result", request.request_id,
+                        shape=list(result.audio.shape),
+                        samples=getattr(result, "samples", None),
+                        sample_rate=result.sample_rate,
+                        duration_seconds=result.audio.shape[0] / result.sample_rate,
+                        token_count=getattr(result, "token_count", None),
+                        reported_audio_duration=getattr(result, "audio_duration", None),
+                        processing_seconds=getattr(result, "processing_time_seconds", None),
+                        peak_memory_gb=getattr(result, "peak_memory_usage", None),
+                        elapsed_seconds=round(time.perf_counter() - started, 3),
+                    )
 
                 if speech_request.stream:
                     # An empty final chunk would encode as a header without audio.
@@ -803,6 +882,13 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             raise HTTPException(status_code=400, detail="No audio generated")
 
         concatenated_audio = np.concatenate(audio_chunks)
+        if debug:
+            _studio_debug(
+                "tts.concatenate", request.request_id,
+                result_count=len(audio_chunks),
+                shape=list(concatenated_audio.shape), sample_rate=sample_rate,
+                duration_seconds=concatenated_audio.shape[0] / sample_rate,
+            )
         self._emit_audio(request, speech_request, concatenated_audio, sample_rate)
         request.emit_done()
 
@@ -1105,7 +1191,8 @@ async def tts_speech(payload: SpeechRequest, request: Request):
         _stream_inference_results(handle, request),
         media_type=f"audio/{payload.response_format}",
         headers={
-            "Content-Disposition": f"attachment; filename=speech.{payload.response_format}"
+            "Content-Disposition": f"attachment; filename=speech.{payload.response_format}",
+            "X-MLX-Request-ID": handle.context.request_id,
         },
     )
 
@@ -1172,7 +1259,10 @@ async def tts_speech_clone(
         return Response(
             content=result,
             media_type="audio/wav",
-            headers={"Content-Disposition": "attachment; filename=speech.wav"},
+            headers={
+                "Content-Disposition": "attachment; filename=speech.wav",
+                "X-MLX-Request-ID": handle.context.request_id,
+            },
         )
     except HTTPException:
         raise
@@ -1334,6 +1424,7 @@ async def stt_transcriptions(
     return StreamingResponse(
         _stream_inference_results(handle, request, ndjson_errors=True),
         media_type="application/x-ndjson",
+        headers={"X-MLX-Request-ID": handle.context.request_id},
     )
 
 
