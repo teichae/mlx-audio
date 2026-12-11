@@ -81,8 +81,8 @@ Forced alignment는 입력 대본을 기준으로 정렬하므로 발화 누락�
 시간을 생성하지 않습니다. 편집 전 실제 음성과 자막을 확인하세요.
 모델은 최초 사용 시 다운로드되며 기존 서버의 모델 캐시 정책을 따릅니다.
 
-분할 생성 및 병합은 현재 브라우저에서 기존 TTS/STT API를 순차 호출하는
-방식입니다. 서버 측 통합 작업 API는 아직 구현하지 않았습니다.
+기존 UI는 브라우저에서 기존 TTS/STT API를 순차 호출하는 방식을 유지합니다.
+Codex 등 외부 클라이언트는 아래 서버 통합 내레이션 API를 사용할 수 있습니다.
 
 ## 디버그 모드
 
@@ -123,5 +123,133 @@ Forced alignment는 입력 대본을 기준으로 정렬하므로 발화 누락�
 - 기존 `POST /v1/audio/transcriptions`: multipart `file`, `model`,
   `text`, `language`, `response_format=ndjson`으로 Forced Aligner 호출.
 
-History는 현재 브라우저 로컬 기능입니다. 공유 서버 저장소, MCP 및 FCPXML
-자동 생성은 아직 구현하지 않았습니다.
+History는 기존 UI의 브라우저 로컬 기능입니다. 서버 내레이션 작업은 별도의
+로컬 디렉터리에 저장합니다. UI의 IndexedDB 이력과 서버 작업 이력의 동기화,
+MCP 및 FCPXML 자동 생성은 아직 구현하지 않았습니다.
+
+## Codex / 서버 내레이션 API
+
+기존 API와 동일한 추론 브로커를 통해 TTS와 Forced Aligner를 실행합니다.
+서버가 대본 분할, EOS 검증, 재시도 및 fallback, WAV 병합, 단어 정렬,
+무음 축소, SRT와 장면별 WAV, JSON/ZIP 내보내기를 수행합니다.
+
+### 기본 프로필
+
+`gaming-sohee`는 실제 20줄 대본을 2줄씩 분할하여 최초 시도 10회 모두
+성공한 설정을 그대로 사용합니다.
+
+| 항목 | 설정 |
+|---|---|
+| model | mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit |
+| voice | sohee |
+| lang_code | korean |
+| seed | 42 |
+| temperature | 0.95 |
+| top_p | 0.95 |
+| top_k | 40 |
+| repetition_penalty | 1.0 |
+| max_tokens | 512 |
+| chunk_lines | 2 |
+
+Instruct: Speak with bright, lively energy, expressive intonation and a brisk but clearly articulated pace. Sound excited without shouting.
+
+### 작업 실행
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/audio/voice-profiles/gaming-sohee
+
+curl -fsS -X POST http://127.0.0.1:8000/v1/audio/narrations \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "project_name": "steam-indie-games",
+    "voice_profile": "gaming-sohee",
+    "script": "오늘 소개할 게임은 스팀에서 좋은 평가를 받은 인디 게임입니다.\n독특한 전투 시스템과 아름다운 그래픽이 매력적인데요.",
+    "chunk_lines": 2,
+    "max_tokens": 512,
+    "max_retries": 2,
+    "auto_align": true,
+    "alignment_language": "korean",
+    "trim_silence": true,
+    "export_srt": true,
+    "export_segments": true,
+    "verbose": true
+  }'
+```
+
+POST는 HTTP 202와 `job_id`, `status_url`, `result_url`, `download_url`을
+반환합니다. 이후 `job_id`를 사용합니다.
+
+| Method | Endpoint | 의미 |
+|---|---|---|
+| GET | /v1/audio/voice-profiles | 프로필 목록 |
+| GET | /v1/audio/voice-profiles/{name} | 프로필 조회 |
+| POST | /v1/audio/voice-profiles | 새 CustomVoice 프로필 저장 (기존 이름은 409) |
+| POST | /v1/audio/narrations | 작업 등록 |
+| GET | /v1/audio/narrations/{job_id} | 진행 상태 |
+| GET | /v1/audio/narrations/{job_id}/result | JSON 결과/파일 URL |
+| GET | /v1/audio/narrations/{job_id}/download | ZIP |
+| GET | /v1/audio/narrations/{job_id}/files/{name} | 결과 파일 개별 다운로드 |
+
+```bash
+JOB_ID='POST 응답의 job_id'
+curl -fsS "http://127.0.0.1:8000/v1/audio/narrations/$JOB_ID"
+curl -fsS "http://127.0.0.1:8000/v1/audio/narrations/$JOB_ID/result"
+curl -fsS "http://127.0.0.1:8000/v1/audio/narrations/$JOB_ID/download" -o narration.zip
+```
+
+상태: `queued`, `running`, `completed`, `partial`, `failed`, `interrupted`.
+진행 중에는 `phase`, `completed_groups`, `total_groups`, `generated_chunks`,
+`aligned_chunks`, `attempts`를 확인합니다. `completed`와 결과 JSON의
+`complete: true`를 모두 확인한 뒤 영상 타임라인을 구성하세요.
+`partial`은 진단/복구용으로 다운로드할 수 있지만 전체 대본의 완성을
+의미하지 않습니다. 정렬에 실패하면 원본 WAV를 보존하며 가짜 자막을
+생성하지 않습니다. `auto_align: false`이면 WAV와 JSON만 생성합니다.
+
+### Codex용 CLI
+
+저장소 루트에서:
+
+```bash
+python3 scripts/narration_client.py \
+  --script-file script.txt \
+  --profile gaming-sohee \
+  --project-name steam-indie-games \
+  --max-retries 2 \
+  --output ./output/narration.zip
+
+unzip ./output/narration.zip -d ./output/narration
+```
+
+재현성 테스트에는 `--max-retries 0 --verbose`를 사용합니다.
+CLI는 완료 시 0, 부분 결과 ZIP을 받은 경우 2, 실패 시 1을 반환합니다.
+폴링 중 클라이언트를 종료해도 서버 작업은 계속 진행됩니다. 이전 job_id로
+`--job-id JOB_ID --output ./output/narration.zip`을 실행하여 다시 조회/다운로드할
+수 있습니다. 이미 존재하는 출력 ZIP은 덮어쓰지 않습니다.
+
+### 저장소와 제약
+
+- 기본 저장소: `~/.mlx-audio/narrations/voice_profiles/` 및
+  `~/.mlx-audio/narrations/jobs/<job_id>/`.
+  `MLX_AUDIO_NARRATION_DIR` 환경 변수로 변경할 수 있습니다.
+- 작업별 request.json, job.json, attempts.json, 생성된 chunks/, 결과 WAV/JSON/SRT/ZIP을
+  저장합니다. 프로필은 작업 등록 시 스냅샷으로 보존됩니다.
+- 신규 엔드포인트는 로컬 루프백 클라이언트만 허용합니다. 기존 서버를
+  인터넷에 직접 노출하지 마세요. 단일 서버 프로세스 전용이며 인증, 작업
+  자동 삭제, 재시작 후 자동 재개는 아직 없습니다. 재시작 전 완료하지 못한
+  작업은 interrupted 상태가 되며 기존 파일은 보존됩니다.
+- 동시에 실행되는 내레이션 작업은 1개, 대기 포함 최대 4개입니다.
+  대본은 최대 120장면 및 16,000자, 작업 음성은 최대 30분,
+  분할 최대 3,750토큰(300초)으로 제한합니다.
+- 통합 API는 지정된 Qwen 1.7B/0.6B CustomVoice 모델의 프로필만 지원합니다.
+  0.6B는 Instruct를 지원하지 않습니다. 음성 복제는 기존 /speech/clone
+  API에서 계속 사용할 수 있으며 통합 작업에는 아직 포함하지 않습니다.
+- 생성 결과는 원본 샘플레이트를 유지합니다(현재 Qwen 24kHz).
+  강제 정렬은 실제 발화 내용에 대한 ASR 검증이 아닙니다.
+
+CPU-only 회귀 테스트 (모델 로드 없이 모의 TTS/STT 사용):
+
+```bash
+uv run --extra server --extra tts --extra stt --with soynlp \
+  python -m unittest discover -s tests -p test_narration_service.py
+```
+
