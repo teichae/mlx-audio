@@ -7,8 +7,8 @@ import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } f
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import {
   alignScenes, compactNarration, deleteHistory, downloadBlob, exportNarration, listHistory, makeSrt, narrationCuts,
-  readWav, requestAlignment, saveHistory, sliceWav, splitScript,
-  type HistoryEntry, type SpeechRequestPayload,
+  joinGeneratedWavs, planScript, readWav, requestAlignment, saveHistory, sliceWav, speechText, splitScript,
+  type HistoryEntry, type SpeechRequestPayload, type WavInfo, type Scene,
 } from "./tts-studio"
 
 // Custom range input component with colored progress
@@ -179,6 +179,9 @@ export default function SpeechSynthesis() {
   const [reference, setReference] = useState<HistoryEntry["reference"]>()
   const [favoritesOnly, setFavoritesOnly] = useState(false)
   const [autoAlign, setAutoAlign] = useState(false)
+  const [generationMode, setGenerationMode] = useState<"full" | "chunk">("chunk")
+  const [chunkLines, setChunkLines] = useState(2)
+  const [generationProgress, setGenerationProgress] = useState("")
   const [trimSilence, setTrimSilence] = useState(true)
   const [previewTrimmed, setPreviewTrimmed] = useState(false)
   const [alignmentLanguage, setAlignmentLanguage] = useState("korean")
@@ -304,6 +307,8 @@ export default function SpeechSynthesis() {
     setSpeed(request.speed ?? 1)
     setInstruct(request.instruct ?? "")
     setReference(entry.reference)
+    setGenerationMode(entry.generation?.mode ?? "full")
+    setChunkLines(entry.generation?.maxLines ?? 2)
     setAdvanced({
       randomSeed: request.seed === undefined,
       seed: String(request.seed ?? 42),
@@ -321,7 +326,7 @@ export default function SpeechSynthesis() {
       setGenerationError("참조 WAV는 20MiB 이하여야 합니다. 짧은 음성을 선택하세요.")
       return
     }
-    setReference({ audio: entry.audio, text: entry.request.input, name: "생성 음성 " + new Date(entry.createdAt).toLocaleString("ko-KR") })
+    setReference({ audio: entry.audio, text: entry.generation?.chunks.flatMap((chunk) => chunk.sceneTexts).join(" ") ?? entry.request.input, name: "생성 음성 " + new Date(entry.createdAt).toLocaleString("ko-KR") })
     setBaseModel(QWEN_BASE)
     const language = entry.request.lang_code
     setLangCode(language === "a" || language === "b" ? "english" : language === "z" ? "chinese" : language ?? "korean")
@@ -367,10 +372,34 @@ export default function SpeechSynthesis() {
     setAlignmentError(null)
     try {
       const wav = await readWav(entry.audio)
-      if (wav.duration > 300) throw new Error("5분을 초과하는 음성은 나누어 생성해 주세요.")
-      const parts = splitScript(entry.request.input)
-      const words = await requestAlignment(apiBase, entry.audio, parts.join("\n"), alignmentLanguage)
-      const scenes = alignScenes(parts, words, wav.duration)
+      const scenes: Scene[] = []
+      const chunks = entry.generation?.chunks
+      if (chunks?.length) {
+        for (let i = 0; i < chunks.length; i++) {
+          const chunk = chunks[i]
+          const start = chunk.startFrame / wav.sampleRate
+          const end = chunk.endFrame / wav.sampleRate
+          const duration = end - start
+          if (duration > 300) throw new Error("분할 " + (i + 1) + "의 음성이 5분을 초과합니다.")
+          setGenerationProgress("정렬 " + (i + 1) + "/" + chunks.length)
+          try {
+            const audio = sliceWav(wav, start, end)
+            const words = await requestAlignment(apiBase, audio, speechText(chunk.sceneTexts), alignmentLanguage)
+            const aligned = alignScenes(chunk.sceneTexts, words, duration)
+            scenes.push(...aligned.map((scene) => ({
+              ...scene, start: scene.start + start, end: scene.end + start,
+              cutStart: scene.cutStart + start, cutEnd: scene.cutEnd + start,
+            })))
+          } catch (error) {
+            throw new Error("분할 " + (i + 1) + "/" + chunks.length + " 정렬 실패: " + (error instanceof Error ? error.message : String(error)))
+          }
+        }
+      } else {
+        if (wav.duration > 300) throw new Error("5분을 초과하는 음성은 나누어 생성해 주세요.")
+        const parts = splitScript(entry.request.input)
+        const words = await requestAlignment(apiBase, entry.audio, speechText(parts), alignmentLanguage)
+        scenes.push(...alignScenes(parts, words, wav.duration))
+      }
       const updated = { ...entry, scenes, alignmentLanguage }
       setCurrentEntry(updated)
       await persistEntry(updated)
@@ -378,6 +407,7 @@ export default function SpeechSynthesis() {
       setAlignmentError(error instanceof Error ? error.message : "음성 정렬에 실패했습니다.")
     } finally {
       setIsAligning(false)
+      setGenerationProgress("")
     }
   }
 
@@ -559,38 +589,63 @@ export default function SpeechSynthesis() {
         } : {}),
         response_format: "wav",
       }
-      let response: Response
-      if (isCloning && reference) {
-        const body = new FormData()
-        body.append("reference", reference.audio, "reference.wav")
-        body.append("settings", JSON.stringify(payload))
-        response = await fetch(endpoint, { method: "POST", body })
-      } else {
-        response = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        })
+      // A scene newline is an editing marker, not a TTS instruction.
+      // Keep the original script in history and each actual request separately.
+      const mode = isQwen ? generationMode : "full"
+      const groups = planScript(text, mode, chunkLines)
+      const generated: { wav: WavInfo; request: SpeechRequestPayload; sceneTexts: string[] }[] = []
+      let failure: string | null = null
+      for (let i = 0; i < groups.length; i++) {
+        const sceneTexts = groups[i]
+        const chunkRequest: SpeechRequestPayload = {
+          ...payload,
+          input: isQwen ? speechText(sceneTexts) : text,
+        }
+        setGenerationProgress("음성 생성 " + (i + 1) + "/" + groups.length)
+        try {
+          let response: Response
+          if (isCloning && reference) {
+            const body = new FormData()
+            body.append("reference", reference.audio, "reference.wav")
+            body.append("settings", JSON.stringify(chunkRequest))
+            response = await fetch(endpoint, { method: "POST", body })
+          } else {
+            response = await fetch(endpoint, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(chunkRequest),
+            })
+          }
+          if (!response.ok) {
+            const detail = await response.text()
+            throw new Error("API 요청 실패 (HTTP " + response.status + "): " + detail.slice(0, 500))
+          }
+          const blob = await response.blob()
+          if (!blob.size) throw new Error("서버에서 빈 음성 파일을 반환했습니다.")
+          const wav = await readWav(blob)
+          generated.push({ wav, request: chunkRequest, sceneTexts })
+        } catch (error) {
+          failure = "분할 " + (i + 1) + "/" + groups.length + " 생성 실패: " + (error instanceof Error ? error.message : String(error))
+          if (!generated.length) throw new Error(failure)
+          break
+        }
       }
-
-      if (!response.ok) {
-        const detail = await response.text()
-        throw new Error(`API 요청 실패 (HTTP ${response.status}): ${detail.slice(0, 500)}`)
-      }
-
-      const blob = await response.blob()
-      if (!blob.size) throw new Error("서버에서 빈 음성 파일을 반환했습니다.")
+      const { audio, chunks } = joinGeneratedWavs(generated)
       const entry: HistoryEntry = {
         id: crypto.randomUUID(),
         createdAt: Date.now(),
         elapsedMs: Math.round(performance.now() - startedAt),
         request: payload,
-        audio: blob,
+        audio,
         favorite: false,
+        generation: { mode, maxLines: chunkLines, complete: failure === null, totalChunks: groups.length, chunks },
         ...(isCloning && reference ? { reference: { ...reference, text: reference.text.trim() } } : {}),
       }
-      openEntry(entry, !autoAlign)
+      openEntry(entry, !autoAlign && !failure)
       await persistEntry(entry)
+      if (failure) {
+        setGenerationError(failure + " — 완료된 " + chunks.length + "개 분할은 생성 이력에 저장했습니다. 전체 대본이 완성된 것은 아닙니다.")
+      }
       if (autoAlign) await alignEntry(entry)
     } catch (error) {
       // A rejected fetch has no HTTP status (server unreachable, CORS, etc.).
@@ -605,6 +660,7 @@ export default function SpeechSynthesis() {
       }
     } finally {
       setIsGenerating(false)
+      setGenerationProgress("")
     }
   }
 
@@ -708,7 +764,7 @@ export default function SpeechSynthesis() {
                 {busy ? (
                   <>
                     <RefreshCw className="h-4 w-4 mr-1 animate-spin" />
-                    {isExporting ? "내보내는 중..." : isAligning ? "음성 정렬 중..." : "생성 중..."}
+                    {isExporting ? "내보내는 중..." : generationProgress || (isAligning ? "음성 정렬 중..." : "생성 중...")}
                   </>
                 ) : (
                   <>
@@ -727,7 +783,28 @@ export default function SpeechSynthesis() {
                 생성 후 자동 정렬
               </label>
             </div>
-            <p className="text-xs text-gray-500 dark:text-gray-400">장면별 대본을 한 줄씩 입력하면 전체 음성을 생성한 뒤 줄바꿈 기준으로 분할합니다. 한 줄이면 문장 부호와 공백을 기준으로 분할합니다. 한국어 정렬에는 soynlp가 필요합니다. 최대 5분.</p>
+            {isQwen && (
+              <div className="space-y-2 rounded border border-gray-200 dark:border-gray-700 p-2">
+                <label htmlFor="generation-mode" className="block text-xs font-medium">음성 생성 방식</label>
+                <select id="generation-mode" value={generationMode} disabled={busy} onChange={(e) => setGenerationMode(e.target.value === "full" ? "full" : "chunk")} className="w-full rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs">
+                  <option value="chunk">자동 분할 생성 (권장)</option>
+                  <option value="full">전체 대본 일괄 생성</option>
+                </select>
+                {generationMode === "chunk" && (
+                  <div className="flex items-center gap-2">
+                    <label htmlFor="chunk-lines" className="text-xs">분할당 최대 장면 수</label>
+                    <select id="chunk-lines" value={chunkLines} disabled={busy} onChange={(e) => setChunkLines(Number(e.target.value))} className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs">
+                      {[1, 2, 3, 4].map((n) => <option key={n} value={n}>{n}줄</option>)}
+                    </select>
+                    <span className="text-xs text-gray-500">예상 {Math.ceil(splitScript(text).length / chunkLines)}회</span>
+                  </div>
+                )}
+                <p className="text-xs text-gray-500 dark:text-gray-400">줄바꿈은 장면 구분에만 사용하고, Qwen에는 공백으로 연결한 대본을 전달합니다. 동일 참조 음성과 시드·샘플링 설정을 유지하면서 순차 생성합니다.</p>
+              </div>
+            )}
+            <p className="text-xs text-gray-500 dark:text-gray-400">장면별 대본을 한 줄씩 입력하세요. 빈 줄은 무시하고, 한 줄이면 문장 부호와 공백을 기준으로 나눕니다. 한국어 정렬에는 soynlp가 필요합니다. 분할 음성당 최대 5분.</p>
+            {generationProgress && <p role="status" className="text-xs text-sky-600 dark:text-sky-400">{generationProgress}</p>}
+            {currentEntry?.generation && !currentEntry.generation.complete && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">부분 생성된 음성: {currentEntry.generation.chunks.length}/{currentEntry.generation.totalChunks}개 분할만 포함되어 있습니다.</p>}
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor="alignment-language" className="text-xs">정렬 언어</label>
               <select id="alignment-language" value={alignmentLanguage} disabled={busy} onChange={(e) => setAlignmentLanguage(e.target.value)} className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs">
@@ -1154,6 +1231,7 @@ export default function SpeechSynthesis() {
                   <p className="text-xs text-gray-500">{new Date(entry.createdAt).toLocaleString("ko-KR")} · {(entry.elapsedMs / 1000).toFixed(1)}초 소요</p>
                   <p className="break-words text-sm">{entry.request.input.slice(0, 120)}{entry.request.input.length > 120 ? "..." : ""}</p>
                   <p className="break-all text-xs text-gray-500">{entry.request.model.split("/").pop()} · {entry.request.voice ?? "참조 음성"} · 시드 {entry.request.seed ?? "미지정"}</p>
+                  {entry.generation && <p className="text-xs text-gray-500">분할 {entry.generation.chunks.length}/{entry.generation.totalChunks} · {entry.generation.complete ? "생성 완료" : "부분 생성"}</p>}
                   {entry.scenes && <p className="text-xs text-sky-600 dark:text-sky-400">정렬 완료 · 장면 {entry.scenes.length}개</p>}
                   <div className="flex flex-wrap gap-1 text-xs">
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => openEntry(entry, true)}>재생</button>
@@ -1165,7 +1243,7 @@ export default function SpeechSynthesis() {
                   </div>
                   <details className="text-xs">
                     <summary className="cursor-pointer text-gray-500">생성 요청 상세</summary>
-                    <pre className="mt-1 whitespace-pre-wrap break-all">{JSON.stringify(entry.request, null, 2)}</pre>
+                    <pre className="mt-1 whitespace-pre-wrap break-all">{JSON.stringify(entry.generation ? { script: entry.request.input, generation: entry.generation } : entry.request, null, 2)}</pre>
                   </details>
                 </div>
               ))}
