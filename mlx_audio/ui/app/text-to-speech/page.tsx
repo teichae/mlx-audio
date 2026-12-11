@@ -56,9 +56,10 @@ function RangeInput({
 // CustomVoice configuration. Other TTS families use their own IDs.
 const QWEN_CUSTOM_VOICE = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
 const QWEN_STYLE_VOICE = "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit"
+const QWEN_BASE = "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16"
 
-function isQwenCustomVoice(model: string): boolean {
-  return model === QWEN_CUSTOM_VOICE || model === QWEN_STYLE_VOICE
+function isQwenModel(model: string): boolean {
+  return model === QWEN_CUSTOM_VOICE || model === QWEN_STYLE_VOICE || model === QWEN_BASE
 }
 
 const STYLE_PRESETS = [
@@ -153,7 +154,7 @@ const QWEN_NATIVE_DEFAULTS: Record<string, string> = {
 }
 
 function defaultVoice(model: string, language: string): string {
-  if (isQwenCustomVoice(model)) return QWEN_NATIVE_DEFAULTS[language] || "sohee"
+  if (isQwenModel(model)) return QWEN_NATIVE_DEFAULTS[language] || "sohee"
   if (model.toLowerCase().includes("kokoro")) {
     return language === "z" ? "zf_xiaobei" : language === "b" ? "bf_emma" : "af_heart"
   }
@@ -175,6 +176,7 @@ export default function SpeechSynthesis() {
   const [historyLoading, setHistoryLoading] = useState(true)
   const [historyError, setHistoryError] = useState<string | null>(null)
   const [currentEntry, setCurrentEntry] = useState<HistoryEntry | null>(null)
+  const [reference, setReference] = useState<HistoryEntry["reference"]>()
   const [favoritesOnly, setFavoritesOnly] = useState(false)
   const [autoAlign, setAutoAlign] = useState(false)
   const [alignmentLanguage, setAlignmentLanguage] = useState("korean")
@@ -253,7 +255,9 @@ export default function SpeechSynthesis() {
   // Get the current full model name
   const model = getFullModelName()
 
-  const isQwen = isQwenCustomVoice(baseModel)
+  const isQwen = isQwenModel(baseModel)
+  const isCloning = baseModel === QWEN_BASE
+  const invalidReference = isCloning && (!reference || !reference.text.trim() || reference.audio.size > 20 * 1024 * 1024)
   const supportsInstruct = baseModel === QWEN_STYLE_VOICE
   const isKokoro = model.toLowerCase().includes("kokoro")
   const languages = isQwen ? QWEN_LANGUAGES : KOKORO_LANGUAGES
@@ -297,6 +301,7 @@ export default function SpeechSynthesis() {
     setSelectedVoice(request.voice ?? defaultVoice(request.model, request.lang_code ?? "a"))
     setSpeed(request.speed ?? 1)
     setInstruct(request.instruct ?? "")
+    setReference(entry.reference)
     setAdvanced({
       randomSeed: request.seed === undefined,
       seed: String(request.seed ?? 42),
@@ -306,6 +311,20 @@ export default function SpeechSynthesis() {
       topK: request.top_k ?? 40,
       repetitionPenalty: request.repetition_penalty ?? 1,
     })
+    setActiveTab("settings")
+  }
+
+  const useAsReference = (entry: HistoryEntry) => {
+    if (entry.audio.size > 20 * 1024 * 1024) {
+      setGenerationError("참조 WAV는 20MiB 이하여야 합니다. 짧은 음성을 선택하세요.")
+      return
+    }
+    setReference({ audio: entry.audio, text: entry.request.input, name: "생성 음성 " + new Date(entry.createdAt).toLocaleString("ko-KR") })
+    setBaseModel(QWEN_BASE)
+    const language = entry.request.lang_code
+    setLangCode(language === "a" || language === "b" ? "english" : language === "z" ? "chinese" : language ?? "korean")
+    setInstruct("")
+    setGenerationError(null)
     setActiveTab("settings")
   }
 
@@ -456,8 +475,8 @@ export default function SpeechSynthesis() {
   const handleModelChange = (newModel: string) => {
     setBaseModel(newModel)
     // Preserve the selected language and speaker when switching between Qwen sizes.
-    if (isQwenCustomVoice(baseModel) && isQwenCustomVoice(newModel)) return
-    const language = isQwenCustomVoice(newModel) ? "korean" : "a"
+    if (isQwenModel(baseModel) && isQwenModel(newModel)) return
+    const language = isQwenModel(newModel) ? "korean" : "a"
     setLangCode(language)
     setSelectedVoice(defaultVoice(newModel, language))
     // Set default quantization based on available options
@@ -487,6 +506,10 @@ export default function SpeechSynthesis() {
 
   const handleGenerate = async () => {
     if (!audioRef.current || busy || !text.trim()) return
+    if (invalidReference) {
+      setGenerationError("20MiB 이하의 참조 WAV와 실제 발화 대본을 입력하세요.")
+      return
+    }
     const fixedSeed = parseSeed(advanced.seed)
     if (isQwen && !advanced.randomSeed && fixedSeed === null) {
       setGenerationError("시드는 0~4,294,967,295 사이의 정수여야 합니다.")
@@ -496,7 +519,7 @@ export default function SpeechSynthesis() {
     setGenerationError(null)
     audioRef.current.pause()
 
-    const endpoint = apiBase + "/v1/audio/speech"
+    const endpoint = apiBase + (isCloning ? "/v1/audio/speech/clone" : "/v1/audio/speech")
     const startedAt = performance.now()
 
     try {
@@ -506,7 +529,7 @@ export default function SpeechSynthesis() {
       const payload: SpeechRequestPayload = {
         model,
         input: text,
-        voice: selectedVoice,
+        ...(!isCloning ? { voice: selectedVoice } : { ref_text: reference?.text.trim() }),
         ...(isQwen ? {} : { speed }),
         ...(isKokoro || isQwen ? { lang_code: langCode } : {}),
         ...(supportsInstruct && instruct.trim() ? { instruct: instruct.trim() } : {}),
@@ -519,13 +542,19 @@ export default function SpeechSynthesis() {
         } : {}),
         response_format: "wav",
       }
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(payload),
-      })
+      let response: Response
+      if (isCloning && reference) {
+        const body = new FormData()
+        body.append("reference", reference.audio, "reference.wav")
+        body.append("settings", JSON.stringify(payload))
+        response = await fetch(endpoint, { method: "POST", body })
+      } else {
+        response = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        })
+      }
 
       if (!response.ok) {
         const detail = await response.text()
@@ -541,6 +570,7 @@ export default function SpeechSynthesis() {
         request: payload,
         audio: blob,
         favorite: false,
+        ...(isCloning && reference ? { reference: { ...reference, text: reference.text.trim() } } : {}),
       }
       openEntry(entry, !autoAlign)
       await persistEntry(entry)
@@ -626,7 +656,7 @@ export default function SpeechSynthesis() {
                   <ChevronDown className="absolute right-1.5 top-1.5 h-3 w-3 pointer-events-none" />
                 </div>
               )}
-              {(isKokoro || isQwen) && (
+              {(isKokoro || (isQwen && !isCloning)) && (
                 <div className="relative">
                   <select
                     className="flex appearance-none items-center rounded-md border border-gray-200 dark:border-gray-700 px-2 py-1 pr-6 text-xs bg-white dark:bg-gray-800"
@@ -656,7 +686,7 @@ export default function SpeechSynthesis() {
               <button
                 className={`rounded-md bg-sky-500 dark:bg-sky-600 px-3 py-1 text-sm text-white flex items-center hover:bg-sky-600 dark:hover:bg-sky-700 ${isGenerating ? "animate-pulse" : ""}`}
                 onClick={handleGenerate}
-                disabled={busy || !text.trim() || invalidSeed}
+                disabled={busy || !text.trim() || invalidSeed || invalidReference}
               >
                 {busy ? (
                   <>
@@ -756,6 +786,7 @@ export default function SpeechSynthesis() {
                       <option value="mlx-community/Spark-TTS-0.5B-bf16">SparkTTS</option>
                       <option value={QWEN_CUSTOM_VOICE}>Qwen3-TTS 0.6B (8비트)</option>
                       <option value={QWEN_STYLE_VOICE}>Qwen3-TTS 1.7B (8비트, 말투 제어)</option>
+                      <option value={QWEN_BASE}>Qwen3-TTS 0.6B Base (음성 복제)</option>
                     </select>
                     <ChevronDown className="absolute right-2 top-2 h-4 w-4 pointer-events-none" />
                   </div>
@@ -794,7 +825,45 @@ export default function SpeechSynthesis() {
 
               {isQwen ? (
                 <div className="space-y-4">
-                  {supportsInstruct ? (
+                  {isCloning ? (
+                    <div className="space-y-2">
+                      <h2 className="text-sm font-medium">참조 음성 (Voice Cloning)</h2>
+                      <label htmlFor="reference-upload" className="block text-xs">참조 WAV 파일</label>
+                      <input
+                        id="reference-upload"
+                        type="file"
+                        accept=".wav,audio/wav"
+                        disabled={busy}
+                        className="w-full text-xs"
+                        onChange={(event) => {
+                          const file = event.target.files?.[0]
+                          if (file) setReference({ audio: file, text: "", name: file.name })
+                          event.target.value = ""
+                        }}
+                      />
+                      {reference && (
+                        <div className="space-y-2">
+                          <p className="break-all text-xs text-gray-500">{reference.name} · {(reference.audio.size / 1024 / 1024).toFixed(2)}MiB</p>
+                          <label htmlFor="reference-text" className="block text-xs">참조 음성의 실제 발화 대본</label>
+                          <textarea
+                            id="reference-text"
+                            rows={4}
+                            disabled={busy}
+                            value={reference.text}
+                            onChange={(e) => setReference({ ...reference, text: e.target.value })}
+                            className="w-full rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 p-2 text-sm"
+                            placeholder="참조 음성에서 실제로 읽은 문장을 정확히 입력하세요."
+                          />
+                          <div className="flex gap-2">
+                            <button type="button" className="rounded border px-2 py-1 text-xs" onClick={() => downloadBlob(reference.audio, "reference.wav")}>참조 WAV 다운로드</button>
+                            <button type="button" disabled={busy} className="rounded border px-2 py-1 text-xs" onClick={() => setReference(undefined)}>참조 해제</button>
+                          </div>
+                        </div>
+                      )}
+                      <p className="text-xs text-gray-500">생성 이력에서 참조 음성으로 사용하거나 직접 WAV를 등록하세요. 20MiB 이하의 짧고 깨끗한 녹음과 정확한 대본을 사용하고, 복제 권한이 있는 음성만 선택하세요. Base 모델은 말투 지시문 대신 참조 음성을 사용합니다.</p>
+                      {invalidReference && <p className="text-xs text-red-600 dark:text-red-400">유효한 참조 음성과 대본이 필요합니다.</p>}
+                    </div>
+                  ) : supportsInstruct ? (
                     <div className="space-y-2">
                       <label htmlFor="style-preset" className="block text-sm font-medium">말투 프리셋</label>
                       <select
@@ -832,7 +901,7 @@ export default function SpeechSynthesis() {
                     </p>
                   )}
                   <p className="text-xs text-gray-500 dark:text-gray-400">
-                    Qwen3-TTS는 지정된 성우를 사용합니다. 이 모델에서는 속도, 음높이, 음량을 수치로 직접 조절할 수 없습니다.
+                    {isCloning ? "Qwen3-TTS Base는 참조 음성을 사용합니다." : "Qwen3-TTS는 지정된 성우를 사용합니다."} 속도, 음높이, 음량을 수치로 직접 조절할 수 없습니다.
                   </p>
                   <fieldset disabled={isGenerating} className="space-y-3 border-t border-gray-200 dark:border-gray-700 pt-4 disabled:opacity-60">
                     <div className="flex items-center justify-between">
@@ -1064,6 +1133,7 @@ export default function SpeechSynthesis() {
                   <div className="flex flex-wrap gap-1 text-xs">
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => openEntry(entry, true)}>재생</button>
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => restoreRequest(entry)}>설정 복원</button>
+                    <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => useAsReference(entry)}>참조 음성으로 사용</button>
                     <button type="button" className="rounded border px-2 py-1" onClick={() => downloadBlob(entry.audio, "speech_" + entry.id + ".wav")}>WAV</button>
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => void toggleFavorite(entry)}>{entry.favorite ? "★ 즐겨찾기" : "☆ 즐겨찾기"}</button>
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 text-red-600 disabled:opacity-50" onClick={() => void removeEntry(entry)}>삭제</button>
@@ -1095,7 +1165,7 @@ export default function SpeechSynthesis() {
           <div className="flex flex-col justify-between h-full flex-1 px-4 py-2">
             <div className="flex items-center justify-between w-full">
               <div className="text-sm">
-                {lastRequest?.voice ?? selectedVoice}: {(lastRequest?.input ?? text).length > 20 ? (lastRequest?.input ?? text).substring(0, 20) + "..." : (lastRequest?.input ?? text)}
+                {lastRequest ? (lastRequest.voice ?? "참조 음성") : selectedVoice}: {(lastRequest?.input ?? text).length > 20 ? (lastRequest?.input ?? text).substring(0, 20) + "..." : (lastRequest?.input ?? text)}
                 {lastSeed !== undefined && <span className="ml-2 text-xs text-gray-500 dark:text-gray-400">시드: {lastSeed}</span>}
               </div>
               <div className="flex items-center space-x-2">
