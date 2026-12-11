@@ -12,6 +12,8 @@ export type SpeechRequestPayload = {
   repetition_penalty?: number
   ref_text?: string
   verbose?: boolean
+  max_tokens?: number
+  require_eos?: boolean
   response_format: "wav"
 }
 
@@ -22,11 +24,38 @@ export type GenerationChunk = {
   endFrame: number
 }
 
+export type GenerationAttempt = {
+  group: number
+  fallback: boolean
+  attempt: number
+  request: SpeechRequestPayload
+  outcome: "success" | "limit" | "error"
+  requestId?: string | null
+  error?: string
+}
+
+export class SpeechLimitError extends Error {
+  constructor(message: string, public requestId?: string | null) {
+    super(message)
+    this.name = "SpeechLimitError"
+  }
+}
+
+export type GeneratedSpeech = {
+  wav: WavInfo
+  request: SpeechRequestPayload
+  sceneTexts: string[]
+  requestId?: string | null
+}
+
 export type GenerationPlan = {
   mode: "full" | "chunk"
   maxLines: number
   complete: boolean
   totalChunks: number
+  completedGroups?: number
+  retryLimit?: number
+  attempts?: GenerationAttempt[]
   chunks: GenerationChunk[]
 }
 
@@ -131,6 +160,71 @@ export function planScript(script: string, mode: "full" | "chunk", maxLines: num
 
 export function speechText(scenes: string[]): string {
   return scenes.join(" ").replace(/\s+/gu, " ").trim()
+}
+
+// Retry only a confirmed token-limit failure; transport/configuration errors
+// should surface rather than trigger another expensive inference.
+export function retrySpeechRequest(base: SpeechRequestPayload, attempt: number): SpeechRequestPayload {
+  if (attempt === 0) return { ...base }
+  const request = { ...base, seed: ((base.seed ?? 0) + attempt) >>> 0 }
+  if (attempt >= 2) {
+    request.temperature = Math.max(base.temperature ?? 0.7, 0.7)
+    request.repetition_penalty = Math.max(base.repetition_penalty ?? 1.05, 1.05)
+  }
+  return request
+}
+
+export async function generateWithRecovery(
+  groups: string[][],
+  base: SpeechRequestPayload,
+  retryLimit: number,
+  allowFallback: boolean,
+  generate: (request: SpeechRequestPayload, group: number, attempt: number, fallback: boolean) => Promise<{ wav: WavInfo; requestId?: string | null }>,
+  onAttempt?: (attempt: GenerationAttempt) => void,
+): Promise<{ generated: GeneratedSpeech[]; attempts: GenerationAttempt[]; completedGroups: number; failure: string | null }> {
+  if (!Number.isInteger(retryLimit) || retryLimit < 0 || retryLimit > 3) throw new Error("재시도 횟수는 0~3이어야 합니다.")
+  const generated: GeneratedSpeech[] = []
+  const attempts: GenerationAttempt[] = []
+  let completedGroups = 0
+  let failure: string | null = null
+  const record = (attempt: GenerationAttempt) => {
+    attempts.push(attempt)
+    onAttempt?.(attempt)
+  }
+  const run = async (sceneTexts: string[], group: number, fallback: boolean, seedOffset: number) => {
+    const initial = { ...base, input: base.require_eos ? speechText(sceneTexts) : base.input }
+    if (fallback && base.seed !== undefined) initial.seed = (base.seed + seedOffset) >>> 0
+    for (let attempt = 0; attempt <= retryLimit; attempt++) {
+      const request = retrySpeechRequest(initial, attempt)
+      try {
+        const result = await generate(request, group, attempt + 1, fallback)
+        generated.push({ ...result, request, sceneTexts })
+        record({ group, fallback, attempt: attempt + 1, request, outcome: "success", requestId: result.requestId })
+        return
+      } catch (error) {
+        const limit = error instanceof SpeechLimitError
+        record({ group, fallback, attempt: attempt + 1, request, outcome: limit ? "limit" : "error", requestId: limit ? error.requestId : undefined, error: error instanceof Error ? error.message : String(error) })
+        if (!limit || attempt === retryLimit) throw error
+      }
+    }
+  }
+  for (let i = 0; i < groups.length; i++) {
+    try {
+      try {
+        await run(groups[i], i + 1, false, 0)
+      } catch (error) {
+        if (!(error instanceof SpeechLimitError) || !allowFallback || groups[i].length <= 1) throw error
+        for (let j = 0; j < groups[i].length; j++) {
+          await run([groups[i][j]], i + 1, true, (retryLimit + 1) * (j + 1))
+        }
+      }
+      completedGroups++
+    } catch (error) {
+      failure = "분할 " + (i + 1) + "/" + groups.length + " 생성 실패: " + (error instanceof Error ? error.message : String(error))
+      break
+    }
+  }
+  return { generated, attempts, completedGroups, failure }
 }
 
 // Match the aligner's kept characters without inventing timestamps or guessing
