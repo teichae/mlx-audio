@@ -204,6 +204,7 @@ class SpeechRequest(BaseModel):
     stream: bool = False
     streaming_interval: float = 2.0
     max_tokens: int | None = None
+    require_eos: bool = False
     verbose: bool = False
 
 
@@ -568,6 +569,8 @@ def _resolve_sampling_params(model, speech_request: SpeechRequest) -> dict[str, 
 def _resolve_max_tokens(model, speech_request: SpeechRequest) -> dict[str, int]:
     if speech_request.max_tokens is not None:
         return {"max_tokens": speech_request.max_tokens}
+    if speech_request.require_eos:
+        return {"max_tokens": 512}
     generate_config = getattr(model, "generate_config", None)
     if isinstance(generate_config, dict) and isinstance(
         generate_config.get("max_new_tokens"), int
@@ -635,7 +638,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         continuous: bool,
     ) -> bool:
         speech_request: SpeechRequest = request.payload.request
-        if speech_request.seed is not None:
+        if speech_request.seed is not None or speech_request.require_eos:
             return False
 
         hook_name = (
@@ -811,6 +814,11 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
         }
 
         generate = model.generate
+        if speech_request.require_eos:
+            if "require_eos" not in inspect.signature(generate).parameters:
+                raise HTTPException(status_code=400, detail="This model does not support strict EOS generation.")
+            generate_kwargs["require_eos"] = True
+            generate_kwargs.setdefault("max_tokens", 512)
         seed = speech_request.seed
         if seed is not None:
             generate_kwargs.update(
@@ -828,6 +836,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
                 reference_shape=list(ref_audio.shape) if hasattr(ref_audio, "shape") else None,
                 reference_present=ref_audio is not None,
                 max_tokens=generate_kwargs.get("max_tokens"),
+                require_eos=speech_request.require_eos,
                 temperature=generate_kwargs.get("temperature"),
                 top_p=generate_kwargs.get("top_p"), top_k=generate_kwargs.get("top_k"),
                 repetition_penalty=generate_kwargs.get("repetition_penalty"),
@@ -1168,9 +1177,42 @@ async def remove_model(model_name: str):
         raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found")
 
 
+def _validate_strict_speech(payload: SpeechRequest) -> None:
+    if not payload.require_eos:
+        return
+    if payload.stream or payload.response_format != "wav":
+        raise HTTPException(status_code=400, detail="require_eos requires non-streaming WAV output.")
+    if payload.max_tokens is not None and not 1 <= payload.max_tokens <= 8192:
+        raise HTTPException(status_code=422, detail="max_tokens must be between 1 and 8192 for strict generation.")
+
+
+async def _strict_speech_response(handle: InferenceHandle) -> Response:
+    # Wait before committing headers so a token-limit failure is a real HTTP
+    # error, not a successful but invalid audio body.
+    from mlx_audio.tts.models.qwen3_tts.errors import GenerationLimitExceeded
+
+    headers = {"X-MLX-Request-ID": handle.context.request_id}
+    try:
+        result = await _await_inference_result(handle)
+    except GenerationLimitExceeded as exc:
+        _studio_debug("tts.limit_exceeded", handle.context.request_id, max_tokens=exc.max_tokens)
+        return JSONResponse(
+            status_code=422,
+            content={"detail": {"code": "generation_limit_exceeded", "message": str(exc), "max_tokens": exc.max_tokens}},
+            headers=headers,
+        )
+    if not isinstance(result, bytes) or not result:
+        raise HTTPException(status_code=500, detail="No audio generated.", headers=headers)
+    return Response(
+        content=result, media_type="audio/wav",
+        headers={**headers, "Content-Disposition": "attachment; filename=speech.wav"},
+    )
+
+
 @app.post("/v1/audio/speech")
 async def tts_speech(payload: SpeechRequest, request: Request):
     """Generate speech audio following the OpenAI text-to-speech API."""
+    _validate_strict_speech(payload)
     if payload.ref_audio and isinstance(payload.ref_audio, str):
         if not os.path.exists(payload.ref_audio):
             raise HTTPException(
@@ -1187,6 +1229,8 @@ async def tts_speech(payload: SpeechRequest, request: Request):
         normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
         stream=payload.stream,
     )
+    if payload.require_eos:
+        return await _strict_speech_response(handle)
     return StreamingResponse(
         _stream_inference_results(handle, request),
         media_type=f"audio/{payload.response_format}",
@@ -1212,6 +1256,7 @@ async def tts_speech_clone(
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    _validate_strict_speech(payload)
     if payload.model != "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16":
         raise HTTPException(status_code=400, detail="Select the supported Qwen Base model.")
     if (
@@ -1251,6 +1296,8 @@ async def tts_speech_clone(
             normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
             stream=False,
         )
+        if payload.require_eos:
+            return await _strict_speech_response(handle)
         # Non-streaming TTS emits one complete WAV. Wait for it before
         # committing HTTP headers so inference failures return real errors.
         result = await _await_inference_result(handle)
