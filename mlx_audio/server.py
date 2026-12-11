@@ -172,6 +172,7 @@ async def app_lifespan(app: FastAPI):
         yield
     finally:
         global INFERENCE_BROKER
+        await narration_service.shutdown()
         if INFERENCE_BROKER is not None:
             INFERENCE_BROKER.stop_and_join()
             INFERENCE_BROKER = None
@@ -1112,6 +1113,61 @@ async def _await_inference_result(handle: InferenceHandle):
             result = chunk.payload
     finally:
         handle.cancel()
+
+
+async def _narration_speech(settings: dict) -> tuple[bytes, str]:
+    """Use the same broker, request schema, and RNG path as the speech API."""
+    from mlx_audio.narration_api import TokenLimitError
+    from mlx_audio.tts.models.qwen3_tts.errors import GenerationLimitExceeded
+
+    payload = SpeechRequest.model_validate(settings)
+    await _preflight_model_load(payload.model, speech_request=payload)
+    handle = get_inference_broker().submit(
+        endpoint_kind="tts",
+        model_name=payload.model,
+        payload=SpeechTaskPayload(request=payload),
+        normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
+        stream=False,
+    )
+    try:
+        result = await _await_inference_result(handle)
+    except GenerationLimitExceeded as exc:
+        raise TokenLimitError(str(exc), handle.context.request_id) from exc
+    if not isinstance(result, bytes) or not result:
+        raise RuntimeError("No audio generated")
+    return result, handle.context.request_id
+
+
+async def _narration_align(data: bytes, script: str, language: str, verbose: bool) -> tuple[list[dict], str]:
+    from mlx_audio.narration_api import ALIGNER
+
+    payload = TranscriptionRequest(model=ALIGNER, text=script, language=language, verbose=verbose)
+    with io.BytesIO(data) as source:
+        audio, sample_rate = audio_read(source, always_2d=False)
+    await _preflight_model_load(payload.model)
+    handle = get_inference_broker().submit(
+        endpoint_kind="stt",
+        model_name=payload.model,
+        payload=TranscriptionTaskPayload(
+            request=payload, filename="narration.wav", audio=audio, sample_rate=sample_rate,
+        ),
+        normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
+        stream=False,
+    )
+    result = await _await_inference_result(handle)
+    if isinstance(result, bytes):
+        result = result.decode("utf-8")
+    for line in str(result).splitlines():
+        value = json.loads(line)
+        if isinstance(value, dict) and isinstance(value.get("items"), list) and value["items"]:
+            return value["items"], handle.context.request_id
+    raise RuntimeError("Forced Aligner returned no word timestamps")
+
+
+from mlx_audio.narration_api import NarrationService
+
+narration_service = NarrationService(_narration_speech, _narration_align)
+app.include_router(narration_service.router)
 
 
 @app.get("/")
