@@ -7,8 +7,8 @@ import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } f
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import {
   alignScenes, compactNarration, deleteHistory, downloadBlob, exportNarration, listHistory, makeSrt, narrationCuts,
-  joinGeneratedWavs, planScript, readWav, requestAlignment, saveHistory, sliceWav, speechText, splitScript,
-  type HistoryEntry, type SpeechRequestPayload, type WavInfo, type Scene,
+  describeChunks, describeWav, joinGeneratedWavs, planScript, readWav, requestAlignment, saveHistory, sliceWav, speechText, splitScript,
+  type DebugEvent, type HistoryEntry, type SpeechRequestPayload, type WavInfo, type Scene,
 } from "./tts-studio"
 
 // Custom range input component with colored progress
@@ -182,6 +182,8 @@ export default function SpeechSynthesis() {
   const [generationMode, setGenerationMode] = useState<"full" | "chunk">("chunk")
   const [chunkLines, setChunkLines] = useState(2)
   const [generationProgress, setGenerationProgress] = useState("")
+  const [debugEnabled, setDebugEnabled] = useState(false)
+  const [debugEvents, setDebugEvents] = useState<DebugEvent[]>([])
   const [trimSilence, setTrimSilence] = useState(true)
   const [previewTrimmed, setPreviewTrimmed] = useState(false)
   const [alignmentLanguage, setAlignmentLanguage] = useState("korean")
@@ -367,6 +369,30 @@ export default function SpeechSynthesis() {
     if (previousUrl) URL.revokeObjectURL(previousUrl)
   }
 
+  const recordDebug = (event: string, data: Record<string, unknown>) => {
+    if (!debugEnabled) return
+    setDebugEvents((events) => [...events.slice(-499), { time: new Date().toISOString(), event, data }])
+  }
+
+  const inspectAudio = async (entry: HistoryEntry) => {
+    try {
+      const wav = await readWav(entry.audio)
+      recordDebug("history.inspect", {
+        entryId: entry.id,
+        wav: describeWav(wav),
+        chunks: describeChunks(wav, entry.generation?.chunks ?? []),
+        complete: entry.generation?.complete,
+      })
+    } catch (error) {
+      recordDebug("history.inspect_error", { error: error instanceof Error ? error.message : String(error) })
+    }
+  }
+
+  const downloadDebug = () => {
+    const report = { version: 1, exportedAt: new Date().toISOString(), events: debugEvents }
+    downloadBlob(new Blob([JSON.stringify(report, null, 2)], { type: "application/json" }), "tts-debug-" + Date.now() + ".json")
+  }
+
   const alignEntry = async (entry: HistoryEntry) => {
     setIsAligning(true)
     setAlignmentError(null)
@@ -374,18 +400,22 @@ export default function SpeechSynthesis() {
       const wav = await readWav(entry.audio)
       const scenes: Scene[] = []
       const chunks = entry.generation?.chunks
+      recordDebug("alignment.start", { entryId: entry.id, language: alignmentLanguage, wav: describeWav(wav), chunks: describeChunks(wav, chunks ?? []) })
       if (chunks?.length) {
         for (let i = 0; i < chunks.length; i++) {
           const chunk = chunks[i]
           const start = chunk.startFrame / wav.sampleRate
           const end = chunk.endFrame / wav.sampleRate
           const duration = end - start
-          if (duration > 300) throw new Error("분할 " + (i + 1) + "의 음성이 5분을 초과합니다.")
+          recordDebug("alignment.chunk", { chunk: i + 1, startFrame: chunk.startFrame, endFrame: chunk.endFrame, sampleRate: wav.sampleRate, start, end, durationSeconds: duration })
+          if (duration > 300) throw new Error("분할 " + (i + 1) + "의 음성이 5분을 초과합니다 (" + duration.toFixed(3) + "초, " + (chunk.endFrame - chunk.startFrame) + "프레임 / " + wav.sampleRate + "Hz). 생성된 원본 음성과 디버그 로그를 확인하세요.")
           setGenerationProgress("정렬 " + (i + 1) + "/" + chunks.length)
           try {
             const audio = sliceWav(wav, start, end)
-            const words = await requestAlignment(apiBase, audio, speechText(chunk.sceneTexts), alignmentLanguage)
+            if (debugEnabled) recordDebug("alignment.sliced_wav", { chunk: i + 1, wav: describeWav(await readWav(audio)) })
+            const words = await requestAlignment(apiBase, audio, speechText(chunk.sceneTexts), alignmentLanguage, debugEnabled ? recordDebug : undefined)
             const aligned = alignScenes(chunk.sceneTexts, words, duration)
+            recordDebug("alignment.scenes", { chunk: i + 1, scenes: aligned })
             scenes.push(...aligned.map((scene) => ({
               ...scene, start: scene.start + start, end: scene.end + start,
               cutStart: scene.cutStart + start, cutEnd: scene.cutEnd + start,
@@ -397,13 +427,15 @@ export default function SpeechSynthesis() {
       } else {
         if (wav.duration > 300) throw new Error("5분을 초과하는 음성은 나누어 생성해 주세요.")
         const parts = splitScript(entry.request.input)
-        const words = await requestAlignment(apiBase, entry.audio, speechText(parts), alignmentLanguage)
+        const words = await requestAlignment(apiBase, entry.audio, speechText(parts), alignmentLanguage, debugEnabled ? recordDebug : undefined)
         scenes.push(...alignScenes(parts, words, wav.duration))
       }
       const updated = { ...entry, scenes, alignmentLanguage }
+      recordDebug("alignment.complete", { entryId: entry.id, scenes })
       setCurrentEntry(updated)
       await persistEntry(updated)
     } catch (error) {
+      recordDebug("alignment.error", { error: error instanceof Error ? error.message : String(error) })
       setAlignmentError(error instanceof Error ? error.message : "음성 정렬에 실패했습니다.")
     } finally {
       setIsAligning(false)
@@ -568,6 +600,7 @@ export default function SpeechSynthesis() {
 
     const endpoint = apiBase + (isCloning ? "/v1/audio/speech/clone" : "/v1/audio/speech")
     const startedAt = performance.now()
+    if (debugEnabled) setDebugEvents([])
 
     try {
       // Random mode generates a concrete seed on the client so the exact
@@ -587,12 +620,17 @@ export default function SpeechSynthesis() {
           top_k: advanced.topK,
           repetition_penalty: advanced.repetitionPenalty,
         } : {}),
+        ...(debugEnabled ? { verbose: true } : {}),
         response_format: "wav",
       }
       // A scene newline is an editing marker, not a TTS instruction.
       // Keep the original script in history and each actual request separately.
       const mode = isQwen ? generationMode : "full"
       const groups = planScript(text, mode, chunkLines)
+      recordDebug("generation.plan", {
+        mode, maxLines: chunkLines, groups, request: payload, endpoint,
+        reference: isCloning && reference ? { name: reference.name, bytes: reference.audio.size, textChars: reference.text.length } : null,
+      })
       const generated: { wav: WavInfo; request: SpeechRequestPayload; sceneTexts: string[] }[] = []
       let failure: string | null = null
       for (let i = 0; i < groups.length; i++) {
@@ -602,6 +640,8 @@ export default function SpeechSynthesis() {
           input: isQwen ? speechText(sceneTexts) : text,
         }
         setGenerationProgress("음성 생성 " + (i + 1) + "/" + groups.length)
+        const chunkStartedAt = performance.now()
+        recordDebug("tts.request", { chunk: i + 1, total: groups.length, request: chunkRequest })
         try {
           let response: Response
           if (isCloning && reference) {
@@ -616,6 +656,8 @@ export default function SpeechSynthesis() {
               body: JSON.stringify(chunkRequest),
             })
           }
+          const requestId = response.headers.get("X-MLX-Request-ID")
+          recordDebug("tts.response", { chunk: i + 1, status: response.status, requestId, contentType: response.headers.get("content-type"), headersMs: Math.round(performance.now() - chunkStartedAt) })
           if (!response.ok) {
             const detail = await response.text()
             throw new Error("API 요청 실패 (HTTP " + response.status + "): " + detail.slice(0, 500))
@@ -623,14 +665,26 @@ export default function SpeechSynthesis() {
           const blob = await response.blob()
           if (!blob.size) throw new Error("서버에서 빈 음성 파일을 반환했습니다.")
           const wav = await readWav(blob)
+          recordDebug("tts.wav", { chunk: i + 1, requestId, elapsedMs: Math.round(performance.now() - chunkStartedAt), wav: describeWav(wav), exceedsAlignmentLimit: wav.duration > 300 })
           generated.push({ wav, request: chunkRequest, sceneTexts })
         } catch (error) {
           failure = "분할 " + (i + 1) + "/" + groups.length + " 생성 실패: " + (error instanceof Error ? error.message : String(error))
+          recordDebug("tts.error", { chunk: i + 1, error: failure })
           if (!generated.length) throw new Error(failure)
           break
         }
       }
       const { audio, chunks } = joinGeneratedWavs(generated)
+      if (debugEnabled) {
+        const merged = await readWav(audio)
+        recordDebug("generation.merged", {
+          wav: describeWav(merged),
+          chunks: describeChunks(merged, chunks),
+          expectedFrames: generated.reduce((sum, item) => sum + item.wav.dataLength / item.wav.blockAlign, 0),
+          actualFrames: merged.dataLength / merged.blockAlign,
+          elapsedMs: Math.round(performance.now() - startedAt),
+        })
+      }
       const entry: HistoryEntry = {
         id: crypto.randomUUID(),
         createdAt: Date.now(),
@@ -643,11 +697,13 @@ export default function SpeechSynthesis() {
       }
       openEntry(entry, !autoAlign && !failure)
       await persistEntry(entry)
+      recordDebug("generation.saved", { entryId: entry.id, complete: failure === null, elapsedMs: entry.elapsedMs })
       if (failure) {
         setGenerationError(failure + " — 완료된 " + chunks.length + "개 분할은 생성 이력에 저장했습니다. 전체 대본이 완성된 것은 아닙니다.")
       }
       if (autoAlign) await alignEntry(entry)
     } catch (error) {
+      recordDebug("generation.error", { error: error instanceof Error ? error.message : String(error) })
       // A rejected fetch has no HTTP status (server unreachable, CORS, etc.).
       // Render the actionable error in the page rather than triggering the
       // Next.js development error overlay via console.error.
@@ -819,6 +875,30 @@ export default function SpeechSynthesis() {
               장면 앞뒤의 긴 무음 줄이기 (내레이션용)
             </label>
             <p className="text-xs text-gray-500 dark:text-gray-400">발화 타임스탬프 밖의 조용한 구간만 제거합니다. 문장 앞 약 80ms, 뒤 약 160ms의 여유를 목표로 하며 소리가 감지되면 보존합니다. 원본은 변경되지 않습니다.</p>
+            <div className="space-y-2 rounded border border-gray-200 dark:border-gray-700 p-2">
+              <label className="flex items-center gap-2 text-xs font-medium">
+                <input type="checkbox" checked={debugEnabled} disabled={busy} onChange={(e) => setDebugEnabled(e.target.checked)} />
+                디버그 모드 (TTS / 정렬)
+              </label>
+              {debugEnabled && (
+                <>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">서버 터미널에 추론 로그를 출력하고, 이곳에 요청 ID·실제 대본·WAV 헤더·분할 프레임·정렬 결과를 기록합니다. 보고서에 대본과 생성 설정이 포함됩니다. 참조 WAV 자체는 포함하지 않습니다.</p>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" disabled={busy || !currentEntry} className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs disabled:opacity-50" onClick={() => { if (currentEntry) void inspectAudio(currentEntry) }}>현재 음성 진단</button>
+                    <button type="button" disabled={!debugEvents.length} className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs disabled:opacity-50" onClick={downloadDebug}>디버그 JSON 다운로드</button>
+                    <button type="button" disabled={busy} className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs disabled:opacity-50" onClick={() => setDebugEvents([])}>로그 지우기</button>
+                  </div>
+                  <div className="max-h-72 overflow-auto rounded bg-gray-100 dark:bg-gray-800 p-2 font-mono text-xs">
+                    {debugEvents.length === 0 ? <p className="text-gray-500">아직 기록된 로그가 없습니다.</p> : debugEvents.map((event, i) => (
+                      <details key={event.time + "-" + i} className="border-b border-gray-200 dark:border-gray-700 py-1">
+                        <summary className="cursor-pointer break-all">{event.time.slice(11, 23)} {event.event}</summary>
+                        <pre className="mt-1 whitespace-pre-wrap break-all">{JSON.stringify(event.data, null, 2)}</pre>
+                      </details>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
             {alignmentError && <p role="alert" className="break-words text-xs text-red-600 dark:text-red-400">{alignmentError}</p>}
             {currentEntry?.scenes && (
               <>
