@@ -17,6 +17,7 @@ function OrbMesh({ isListening, isProcessing, audioUrl }: AudioOrbProps) {
   const glowRef = useRef<THREE.Mesh>(null)
   const pointLightRef = useRef<THREE.PointLight>(null)
   const originalVertices = useRef<Vector3[]>([])
+  const audioContextRef = useRef<AudioContext | null>(null)
   const analyserRef = useRef<AnalyserNode | null>(null)
   const dataArrayRef = useRef<Uint8Array | null>(null)
   const audioElementRef = useRef<HTMLAudioElement | null>(null)
@@ -41,6 +42,7 @@ function OrbMesh({ isListening, isProcessing, audioUrl }: AudioOrbProps) {
           const AudioContextClass = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
           if (!AudioContextClass) throw new Error("Web Audio API is not available.")
           const audioContext = new AudioContextClass()
+          audioContextRef.current = audioContext
           analyserRef.current = audioContext.createAnalyser()
           analyserRef.current.fftSize = 256
           const bufferLength = analyserRef.current.frequencyBinCount
@@ -109,13 +111,14 @@ function OrbMesh({ isListening, isProcessing, audioUrl }: AudioOrbProps) {
     let sourceNode: MediaStreamAudioSourceNode | null = null
 
     const connectMicrophone = async () => {
-      if (!analyserRef.current || !isListening) return
+      const audioContext = audioContextRef.current
+      const analyser = analyserRef.current
+      if (!audioContext || !analyser || !isListening) return
 
       try {
         micStream = await navigator.mediaDevices.getUserMedia({ audio: true })
-        const audioContext = analyserRef.current.context
         sourceNode = audioContext.createMediaStreamSource(micStream)
-        sourceNode.connect(analyserRef.current)
+        sourceNode.connect(analyser)
       } catch (error) {
         console.error("Error accessing microphone:", error)
       }
