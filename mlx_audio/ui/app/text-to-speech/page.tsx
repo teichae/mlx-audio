@@ -6,7 +6,7 @@ import { useState, useRef, useEffect } from "react"
 import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } from "lucide-react"
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import {
-  alignScenes, deleteHistory, downloadBlob, listHistory, makeSrt,
+  alignScenes, deleteHistory, downloadBlob, exportNarration, listHistory, makeSrt,
   readWav, requestAlignment, saveHistory, sliceWav, splitScript,
   type HistoryEntry, type SpeechRequestPayload,
 } from "./tts-studio"
@@ -180,7 +180,8 @@ export default function SpeechSynthesis() {
   const [alignmentLanguage, setAlignmentLanguage] = useState("korean")
   const [isAligning, setIsAligning] = useState(false)
   const [alignmentError, setAlignmentError] = useState<string | null>(null)
-  const busy = isGenerating || isAligning
+  const [isExporting, setIsExporting] = useState(false)
+  const busy = isGenerating || isAligning || isExporting
   const [pitch, setPitch] = useState(0)
   const [volume, setVolume] = useState(1)
   const [currentTime, setCurrentTime] = useState("00:00")
@@ -355,6 +356,18 @@ export default function SpeechSynthesis() {
       setAlignmentError(error instanceof Error ? error.message : "음성 정렬에 실패했습니다.")
     } finally {
       setIsAligning(false)
+    }
+  }
+
+  const exportAll = async (entry: HistoryEntry) => {
+    setIsExporting(true)
+    setAlignmentError(null)
+    try {
+      downloadBlob(await exportNarration(entry), "narration_" + entry.id + ".zip")
+    } catch (error) {
+      setAlignmentError(error instanceof Error ? error.message : "ZIP 내보내기에 실패했습니다.")
+    } finally {
+      setIsExporting(false)
     }
   }
 
@@ -648,7 +661,7 @@ export default function SpeechSynthesis() {
                 {busy ? (
                   <>
                     <RefreshCw className="h-4 w-4 mr-1 animate-spin" />
-                    {isAligning ? "음성 정렬 중..." : "생성 중..."}
+                    {isExporting ? "내보내는 중..." : isAligning ? "음성 정렬 중..." : "생성 중..."}
                   </>
                 ) : (
                   <>
@@ -682,6 +695,7 @@ export default function SpeechSynthesis() {
               <>
                 <p className="text-xs text-gray-500 dark:text-gray-400">정렬된 장면 {currentEntry.scenes.length}개 · 발화 누락이나 오발음은 직접 확인해 주세요.</p>
                 <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={busy} className="rounded bg-sky-600 px-2 py-1 text-xs text-white disabled:opacity-50" onClick={() => void exportAll(currentEntry)}>{isExporting ? "ZIP 생성 중..." : "전체 ZIP 다운로드"}</button>
                   <button type="button" className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => downloadBlob(new Blob([makeSrt(currentEntry.scenes ?? [])], { type: "text/plain;charset=utf-8" }), "narration.srt")}>SRT 다운로드</button>
                   <button type="button" className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => downloadBlob(new Blob([JSON.stringify({ request: currentEntry.request, language: currentEntry.alignmentLanguage, scenes: currentEntry.scenes }, null, 2)], { type: "application/json" }), "narration.json")}>타임스탬프 JSON</button>
                 </div>
