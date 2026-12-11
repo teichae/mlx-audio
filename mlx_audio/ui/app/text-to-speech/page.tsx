@@ -314,7 +314,7 @@ export default function SpeechSynthesis() {
     setActiveTab("settings")
   }
 
-  const useAsReference = (entry: HistoryEntry) => {
+  const handleUseAsReference = (entry: HistoryEntry) => {
     if (entry.audio.size > 20 * 1024 * 1024) {
       setGenerationError("참조 WAV는 20MiB 이하여야 합니다. 짧은 음성을 선택하세요.")
       return
@@ -1133,7 +1133,7 @@ export default function SpeechSynthesis() {
                   <div className="flex flex-wrap gap-1 text-xs">
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => openEntry(entry, true)}>재생</button>
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => restoreRequest(entry)}>설정 복원</button>
-                    <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => useAsReference(entry)}>참조 음성으로 사용</button>
+                    <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => handleUseAsReference(entry)}>참조 음성으로 사용</button>
                     <button type="button" className="rounded border px-2 py-1" onClick={() => downloadBlob(entry.audio, "speech_" + entry.id + ".wav")}>WAV</button>
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => void toggleFavorite(entry)}>{entry.favorite ? "★ 즐겨찾기" : "☆ 즐겨찾기"}</button>
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 text-red-600 disabled:opacity-50" onClick={() => void removeEntry(entry)}>삭제</button>
