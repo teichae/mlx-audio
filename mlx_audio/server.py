@@ -42,7 +42,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from huggingface_hub.errors import RepositoryNotFoundError
 from pydantic import BaseModel, Field, ValidationError
-from starlette.background import BackgroundTask
 
 from mlx_audio.audio_io import read as audio_read
 from mlx_audio.audio_io import write as audio_write
@@ -1113,7 +1112,6 @@ async def tts_speech(payload: SpeechRequest, request: Request):
 
 @app.post("/v1/audio/speech/clone")
 async def tts_speech_clone(
-    request: Request,
     reference: UploadFile = File(...),
     settings: str = Form(...),
 ):
@@ -1129,8 +1127,15 @@ async def tts_speech_clone(
 
     if payload.model != "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16":
         raise HTTPException(status_code=400, detail="Select the supported Qwen Base model.")
-    if payload.voice is not None or payload.instruct is not None or payload.ref_audio is not None:
-        raise HTTPException(status_code=400, detail="Cloning requires a reference upload, without voice, instruct or a server path.")
+    if (
+        payload.voice is not None
+        or payload.instruct is not None
+        or payload.ref_audio is not None
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Cloning requires a reference upload, without voice, instruct or a server path.",
+        )
     if not payload.input.strip() or not payload.ref_text or not payload.ref_text.strip():
         raise HTTPException(status_code=400, detail="Input and reference transcript are required.")
     if payload.stream or payload.response_format != "wav":
@@ -1159,24 +1164,22 @@ async def tts_speech_clone(
             normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
             stream=False,
         )
-    except BaseException:
-        path.unlink(missing_ok=True)
+        # Non-streaming TTS emits one complete WAV. Wait for it before
+        # committing HTTP headers so inference failures return real errors.
+        result = await _await_inference_result(handle)
+        if not isinstance(result, bytes) or not result:
+            raise HTTPException(status_code=500, detail="No audio generated.")
+        return Response(
+            content=result,
+            media_type="audio/wav",
+            headers={"Content-Disposition": "attachment; filename=speech.wav"},
+        )
+    except HTTPException:
         raise
-
-    async def stream_and_cleanup():
-        try:
-            async for chunk in _stream_inference_results(handle, request):
-                yield chunk
-        finally:
-            handle.cancel()
-            path.unlink(missing_ok=True)
-
-    return StreamingResponse(
-        stream_and_cleanup(),
-        media_type="audio/wav",
-        headers={"Content-Disposition": "attachment; filename=speech.wav"},
-        background=BackgroundTask(path.unlink, missing_ok=True),
-    )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        path.unlink(missing_ok=True)
 
 
 @app.get("/v1/audio/voices")
