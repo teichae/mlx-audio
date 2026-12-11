@@ -11,6 +11,7 @@ export type SpeechRequestPayload = {
   top_k?: number
   repetition_penalty?: number
   ref_text?: string
+  verbose?: boolean
   response_format: "wav"
 }
 
@@ -183,14 +184,22 @@ export function alignScenes(scenes: string[], words: AlignedWord[], duration: nu
   return result
 }
 
-export async function requestAlignment(apiBase: string, audio: Blob, script: string, language: string): Promise<AlignedWord[]> {
+export type DebugEvent = { time: string; event: string; data: Record<string, unknown> }
+export type DebugSink = (event: string, data: Record<string, unknown>) => void
+
+export async function requestAlignment(apiBase: string, audio: Blob, script: string, language: string, debug?: DebugSink): Promise<AlignedWord[]> {
   const body = new FormData()
   body.append("file", audio, "narration.wav")
   body.append("model", "mlx-community/Qwen3-ForcedAligner-0.6B-8bit")
   body.append("text", script.replace(/\s+/gu, " ").trim())
   body.append("language", language)
   body.append("response_format", "ndjson")
+  if (debug) body.append("verbose", "true")
+  const started = performance.now()
+  debug?.("alignment.request", { language, text: script, bytes: audio.size })
   const response = await fetch(apiBase + "/v1/audio/transcriptions", { method: "POST", body })
+  const requestId = response.headers.get("X-MLX-Request-ID")
+  debug?.("alignment.response", { status: response.status, requestId, headersMs: Math.round(performance.now() - started) })
   if (!response.ok) throw new Error("정렬 API 오류 (HTTP " + response.status + "): " + (await response.text()).slice(0, 500))
   // The native NDJSON route preserves ForcedAlignResult.items, unlike the
   // OpenAI-compatible verbose_json projection in this server version.
@@ -202,6 +211,14 @@ export async function requestAlignment(apiBase: string, audio: Blob, script: str
       if (!value.items.every((item) => typeof item.text === "string" && typeof item.start_time === "number" && typeof item.end_time === "number")) {
         throw new Error("정렬 API 응답 형식이 올바르지 않습니다.")
       }
+      debug?.("alignment.words", {
+        requestId,
+        elapsedMs: Math.round(performance.now() - started),
+        count: value.items.length,
+        zeroDurationCount: value.items.filter((word) => word.end_time <= word.start_time).length,
+        items: value.items.slice(0, 1000),
+        truncated: value.items.length > 1000,
+      })
       return value.items
     }
   }
@@ -235,6 +252,39 @@ export async function readWav(blob: Blob): Promise<WavInfo> {
     throw new Error("압축되지 않은 PCM WAV만 지원합니다.")
   }
   return { bytes, fmt, dataOffset, dataLength, sampleRate, blockAlign, duration: dataLength / blockAlign / sampleRate }
+}
+
+export function describeWav(wav: WavInfo): Record<string, unknown> {
+  const format = new DataView(wav.fmt.buffer, wav.fmt.byteOffset, wav.fmt.byteLength)
+  const frames = wav.dataLength / wav.blockAlign
+  return {
+    fileBytes: wav.bytes.byteLength,
+    dataBytes: wav.dataLength,
+    dataOffset: wav.dataOffset,
+    sampleRate: wav.sampleRate,
+    byteRate: format.getUint32(8, true),
+    channels: format.getUint16(2, true),
+    bitsPerSample: format.getUint16(14, true),
+    blockAlign: wav.blockAlign,
+    frames,
+    durationSeconds: frames / wav.sampleRate,
+    byteRateMatches: format.getUint32(8, true) === wav.sampleRate * wav.blockAlign,
+  }
+}
+
+export function describeChunks(wav: WavInfo, chunks: GenerationChunk[]): Record<string, unknown>[] {
+  return chunks.map((chunk, index) => ({
+    chunk: index + 1,
+    input: chunk.request.input,
+    seed: chunk.request.seed,
+    startFrame: chunk.startFrame,
+    endFrame: chunk.endFrame,
+    frames: chunk.endFrame - chunk.startFrame,
+    durationSeconds: (chunk.endFrame - chunk.startFrame) / wav.sampleRate,
+    inBounds: Number.isSafeInteger(chunk.startFrame) && Number.isSafeInteger(chunk.endFrame) &&
+      chunk.startFrame >= 0 && chunk.endFrame > chunk.startFrame && chunk.endFrame <= wav.dataLength / wav.blockAlign,
+    contiguous: chunk.startFrame === (index === 0 ? 0 : chunks[index - 1].endFrame),
+  }))
 }
 
 export function sliceWav(wav: WavInfo, start: number, end: number): Blob {
