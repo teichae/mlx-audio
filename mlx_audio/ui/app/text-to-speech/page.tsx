@@ -64,6 +64,73 @@ const STYLE_PRESETS = [
   { label: "Warm and cheerful", value: "Speak in a warm, cheerful, approachable tone with gentle enthusiasm and natural conversational rhythm." },
   { label: "Dramatic trailer", value: "Use a dramatic, suspenseful delivery with deliberate pauses and expressive emphasis on important words, without shouting." },
 ]
+// Match SpeechRequest's unsigned 32-bit seed range.
+const MAX_SEED = 0xffffffff
+const ADVANCED_SETTINGS_KEY = "mlx-audio-tts-advanced-v1"
+
+type AdvancedSettings = {
+  randomSeed: boolean
+  seed: string
+  useModelDefaults: boolean
+  temperature: number
+  topP: number
+  topK: number
+  repetitionPenalty: number
+}
+
+const DEFAULT_ADVANCED_SETTINGS: AdvancedSettings = {
+  randomSeed: true,
+  seed: "42",
+  useModelDefaults: true,
+  temperature: 0.7,
+  topP: 0.95,
+  topK: 40,
+  repetitionPenalty: 1,
+}
+
+function parseSeed(value: string): number | null {
+  if (!/^\d+$/.test(value)) return null
+  const seed = Number(value)
+  return Number.isSafeInteger(seed) && seed >= 0 && seed <= MAX_SEED ? seed : null
+}
+
+function randomSeed(): number {
+  return crypto.getRandomValues(new Uint32Array(1))[0]
+}
+
+function restoreAdvancedSettings(raw: string | null): AdvancedSettings {
+  if (!raw) return DEFAULT_ADVANCED_SETTINGS
+  const value: unknown = JSON.parse(raw)
+  if (!value || typeof value !== "object") return DEFAULT_ADVANCED_SETTINGS
+  const saved = value as Record<string, unknown>
+  const numberInRange = (value: unknown, min: number, max: number, fallback: number) =>
+    typeof value === "number" && Number.isFinite(value) && value >= min && value <= max ? value : fallback
+  return {
+    randomSeed: typeof saved.randomSeed === "boolean" ? saved.randomSeed : true,
+    seed: typeof saved.seed === "string" && parseSeed(saved.seed) !== null ? saved.seed : "42",
+    useModelDefaults: typeof saved.useModelDefaults === "boolean" ? saved.useModelDefaults : true,
+    temperature: numberInRange(saved.temperature, 0, 1.5, 0.7),
+    topP: numberInRange(saved.topP, 0.05, 1, 0.95),
+    topK: Math.round(numberInRange(saved.topK, 0, 100, 40)),
+    repetitionPenalty: numberInRange(saved.repetitionPenalty, 1, 1.5, 1),
+  }
+}
+
+type SpeechRequestPayload = {
+  model: string
+  input: string
+  voice: string
+  speed?: number
+  lang_code?: string
+  instruct?: string
+  seed?: number
+  temperature?: number
+  top_p?: number
+  top_k?: number
+  repetition_penalty?: number
+  response_format: "wav"
+}
+
 const QWEN_LANGUAGES = [
   { code: "korean", label: "한국어 (Korean)" },
   { code: "english", label: "English" },
@@ -109,6 +176,11 @@ export default function SpeechSynthesis() {
   const [isGenerating, setIsGenerating] = useState(false)
   const [speed, setSpeed] = useState(1)
   const [instruct, setInstruct] = useState("")
+  const [advanced, setAdvanced] = useState<AdvancedSettings>(DEFAULT_ADVANCED_SETTINGS)
+  const [advancedLoaded, setAdvancedLoaded] = useState(false)
+  // Snapshot the actual successful request, not the currently edited form.
+  // This is also the metadata that a future history entry can retain.
+  const [lastRequest, setLastRequest] = useState<SpeechRequestPayload | null>(null)
   const [pitch, setPitch] = useState(0)
   const [volume, setVolume] = useState(1)
   const [currentTime, setCurrentTime] = useState("00:00")
@@ -188,6 +260,34 @@ export default function SpeechSynthesis() {
     a: AM_VOICES, b: GB_VOICES, z: ZH_VOICES,
   }
   const voices = isQwen ? QWEN_VOICES : (kokoroVoices[langCode] || AM_VOICES)
+  const invalidSeed = isQwen && !advanced.randomSeed && parseSeed(advanced.seed) === null
+  const lastSeed = lastRequest?.seed
+
+  useEffect(() => {
+    try {
+      setAdvanced(restoreAdvancedSettings(localStorage.getItem(ADVANCED_SETTINGS_KEY)))
+    } catch {
+      // Storage may be disabled or contain invalid JSON.
+    }
+    setAdvancedLoaded(true)
+  }, [])
+
+  useEffect(() => {
+    if (!advancedLoaded) return
+    try {
+      localStorage.setItem(ADVANCED_SETTINGS_KEY, JSON.stringify(advanced))
+    } catch {
+      // The current session still works if persistent storage is unavailable.
+    }
+  }, [advanced, advancedLoaded])
+
+  const updateAdvanced = (changes: Partial<AdvancedSettings>) => {
+    setAdvanced((current) => ({ ...current, ...changes }))
+  }
+
+  const reuseLastSeed = () => {
+    if (lastSeed !== undefined) updateAdvanced({ randomSeed: false, seed: String(lastSeed) })
+  }
 
   useEffect(() => {
     return () => {
@@ -238,6 +338,11 @@ export default function SpeechSynthesis() {
 
   const handleGenerate = async () => {
     if (!audioRef.current || isGenerating || !text.trim()) return
+    const fixedSeed = parseSeed(advanced.seed)
+    if (isQwen && !advanced.randomSeed && fixedSeed === null) {
+      setGenerationError("Seed must be an integer between 0 and 4294967295.")
+      return
+    }
     setIsGenerating(true)
     setGenerationError(null)
     audioRef.current.pause()
@@ -249,20 +354,31 @@ export default function SpeechSynthesis() {
     const endpoint = `${apiBaseUrl}:${apiPort}/v1/audio/speech`
 
     try {
+      // Random mode generates a concrete seed on the client so the exact
+      // value is known and can be reused. Model defaults are not overridden
+      // unless custom sampling is enabled.
+      const payload: SpeechRequestPayload = {
+        model,
+        input: text,
+        voice: selectedVoice,
+        ...(isQwen ? {} : { speed }),
+        ...(isKokoro || isQwen ? { lang_code: langCode } : {}),
+        ...(supportsInstruct && instruct.trim() ? { instruct: instruct.trim() } : {}),
+        ...(isQwen ? { seed: advanced.randomSeed ? randomSeed() : fixedSeed! } : {}),
+        ...(isQwen && !advanced.useModelDefaults ? {
+          temperature: advanced.temperature,
+          top_p: advanced.topP,
+          top_k: advanced.topK,
+          repetition_penalty: advanced.repetitionPenalty,
+        } : {}),
+        response_format: "wav",
+      }
       const response = await fetch(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          model,
-          input: text,
-          voice: selectedVoice,
-          ...(isQwen ? {} : { speed }),
-          ...(isKokoro || isQwen ? { lang_code: langCode } : {}),
-          ...(supportsInstruct && instruct.trim() ? { instruct: instruct.trim() } : {}),
-          response_format: "wav",
-        }),
+        body: JSON.stringify(payload),
       })
 
       if (!response.ok) {
@@ -278,6 +394,8 @@ export default function SpeechSynthesis() {
       const previousUrl = audioUrlRef.current
       audioUrlRef.current = audioUrl
       setHasAudio(true)
+      setLastRequest(payload)
+      setLiked(null)
       setDuration("00:00")
       setCurrentTime("00:00")
 
@@ -412,7 +530,7 @@ export default function SpeechSynthesis() {
               <button
                 className={`rounded-md bg-sky-500 dark:bg-sky-600 px-3 py-1 text-sm text-white flex items-center hover:bg-sky-600 dark:hover:bg-sky-700 ${isGenerating ? "animate-pulse" : ""}`}
                 onClick={handleGenerate}
-                disabled={isGenerating || !text.trim()}
+                disabled={isGenerating || !text.trim() || invalidSeed}
               >
                 {isGenerating ? (
                   <>
@@ -548,6 +666,89 @@ export default function SpeechSynthesis() {
                   <p className="text-xs text-gray-500 dark:text-gray-400">
                     Qwen3-TTS uses a preset speaker. Numeric speed, pitch and volume controls are not available for this model.
                   </p>
+                  <fieldset disabled={isGenerating} className="space-y-3 border-t border-gray-200 dark:border-gray-700 pt-4 disabled:opacity-60">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-sm font-medium">Advanced Generation</h2>
+                      <button
+                        type="button"
+                        className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs"
+                        onClick={() => setAdvanced(DEFAULT_ADVANCED_SETTINGS)}
+                      >
+                        Reset
+                      </button>
+                    </div>
+                    <label className="flex items-center justify-between text-sm">
+                      Random seed
+                      <input type="checkbox" checked={advanced.randomSeed} onChange={(e) => updateAdvanced({ randomSeed: e.target.checked })} />
+                    </label>
+                    <div className="space-y-1">
+                      <label htmlFor="tts-seed" className="block text-xs text-gray-500 dark:text-gray-400">Fixed seed</label>
+                      <div className="flex gap-2">
+                        <input
+                          id="tts-seed"
+                          type="text"
+                          inputMode="numeric"
+                          value={advanced.seed}
+                          disabled={advanced.randomSeed}
+                          aria-invalid={invalidSeed}
+                          onChange={(e) => updateAdvanced({ seed: e.target.value })}
+                          className="min-w-0 flex-1 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-sm disabled:opacity-50"
+                        />
+                        <button
+                          type="button"
+                          className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs"
+                          onClick={() => updateAdvanced({ randomSeed: false, seed: String(randomSeed()) })}
+                        >
+                          Randomize
+                        </button>
+                      </div>
+                      {invalidSeed && (
+                        <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                          Enter an integer from 0 to 4294967295.
+                        </p>
+                      )}
+                      <p className="text-xs text-gray-500 dark:text-gray-400">
+                        Random mode uses a new seed per request. A fixed seed improves reproducibility with the same text and settings, but does not guarantee identical delivery across different texts.
+                      </p>
+                      {lastSeed !== undefined && (
+                        <div className="flex items-center justify-between gap-2 rounded bg-gray-100 dark:bg-gray-800 p-2 text-xs">
+                          <span>Last seed: <span className="font-mono">{lastSeed}</span></span>
+                          <button type="button" className="text-sky-600 dark:text-sky-400 underline" onClick={reuseLastSeed}>Reuse</button>
+                        </div>
+                      )}
+                    </div>
+                    <label className="flex items-center justify-between gap-2 text-sm">
+                      Use model sampling defaults
+                      <input type="checkbox" checked={advanced.useModelDefaults} onChange={(e) => updateAdvanced({ useModelDefaults: e.target.checked })} />
+                    </label>
+                    {!advanced.useModelDefaults && (
+                      <div className="space-y-3">
+                        {([
+                          { key: "temperature", label: "Temperature", min: 0, max: 1.5, step: 0.05 },
+                          { key: "topP", label: "Top P", min: 0.05, max: 1, step: 0.05 },
+                          { key: "topK", label: "Top K", min: 0, max: 100, step: 1 },
+                          { key: "repetitionPenalty", label: "Repetition penalty", min: 1, max: 1.5, step: 0.05 },
+                        ] as const).map(({ key, label, min, max, step }) => (
+                          <div key={key} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span>{label}</span>
+                              <span className="font-mono">{key === "topK" ? advanced[key] : advanced[key].toFixed(2)}</span>
+                            </div>
+                            <RangeInput
+                              min={min}
+                              max={max}
+                              step={step}
+                              value={advanced[key]}
+                              ariaLabel={label}
+                              onChange={(e) => updateAdvanced({ [key]: Number(e.target.value) })}
+                            />
+                          </div>
+                        ))}
+                        <p className="text-xs text-gray-500 dark:text-gray-400">Temperature 0 uses greedy decoding. Top K 0 disables top-k filtering.</p>
+                      </div>
+                    )}
+                    <p className="text-xs text-gray-500 dark:text-gray-400">These settings are saved in this browser. Seeded requests may reduce batch throughput.</p>
+                  </fieldset>
                 </div>
               ) : (
               <>
@@ -699,7 +900,8 @@ export default function SpeechSynthesis() {
           <div className="flex flex-col justify-between h-full flex-1 px-4 py-2">
             <div className="flex items-center justify-between w-full">
               <div className="text-sm">
-                {selectedVoice}: {text.length > 20 ? text.substring(0, 20) + "..." : text}
+                {lastRequest?.voice ?? selectedVoice}: {(lastRequest?.input ?? text).length > 20 ? (lastRequest?.input ?? text).substring(0, 20) + "..." : (lastRequest?.input ?? text)}
+                {lastSeed !== undefined && <span className="ml-2 text-xs text-gray-500 dark:text-gray-400">Seed: {lastSeed}</span>}
               </div>
               <div className="flex items-center space-x-2">
                 <div className="text-xs text-gray-500 dark:text-gray-400 mr-2">How did this sound?</div>
