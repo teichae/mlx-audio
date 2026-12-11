@@ -6,7 +6,7 @@ import { useState, useRef, useEffect } from "react"
 import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } from "lucide-react"
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import {
-  alignScenes, deleteHistory, downloadBlob, exportNarration, listHistory, makeSrt,
+  alignScenes, compactNarration, deleteHistory, downloadBlob, exportNarration, listHistory, makeSrt, narrationCuts,
   readWav, requestAlignment, saveHistory, sliceWav, splitScript,
   type HistoryEntry, type SpeechRequestPayload,
 } from "./tts-studio"
@@ -179,6 +179,8 @@ export default function SpeechSynthesis() {
   const [reference, setReference] = useState<HistoryEntry["reference"]>()
   const [favoritesOnly, setFavoritesOnly] = useState(false)
   const [autoAlign, setAutoAlign] = useState(false)
+  const [trimSilence, setTrimSilence] = useState(true)
+  const [previewTrimmed, setPreviewTrimmed] = useState(false)
   const [alignmentLanguage, setAlignmentLanguage] = useState("korean")
   const [isAligning, setIsAligning] = useState(false)
   const [alignmentError, setAlignmentError] = useState<string | null>(null)
@@ -328,12 +330,13 @@ export default function SpeechSynthesis() {
     setActiveTab("settings")
   }
 
-  const openEntry = (entry: HistoryEntry, autoplay = false) => {
+  const openEntry = (entry: HistoryEntry, autoplay = false, playbackAudio?: Blob) => {
     const audio = audioRef.current
     if (!audio) return
     audio.pause()
     const previousUrl = audioUrlRef.current
-    const url = URL.createObjectURL(entry.audio)
+    const url = URL.createObjectURL(playbackAudio ?? entry.audio)
+    setPreviewTrimmed(playbackAudio !== undefined)
     audioUrlRef.current = url
     setCurrentEntry(entry)
     setLastRequest(entry.request)
@@ -382,7 +385,7 @@ export default function SpeechSynthesis() {
     setIsExporting(true)
     setAlignmentError(null)
     try {
-      downloadBlob(await exportNarration(entry), "narration_" + entry.id + ".zip")
+      downloadBlob(await exportNarration(entry, trimSilence), "narration_" + entry.id + ".zip")
     } catch (error) {
       setAlignmentError(error instanceof Error ? error.message : "ZIP 내보내기에 실패했습니다.")
     } finally {
@@ -392,12 +395,26 @@ export default function SpeechSynthesis() {
 
   const exportScene = async (entry: HistoryEntry, index: number) => {
     try {
-      const scene = entry.scenes?.[index]
-      if (!scene) return
+      if (!entry.scenes?.[index]) return
       const wav = await readWav(entry.audio)
+      const scene = narrationCuts(wav, entry.scenes, trimSilence)[index]
       downloadBlob(sliceWav(wav, scene.cutStart, scene.cutEnd), "scene_" + String(index + 1).padStart(3, "0") + ".wav")
     } catch (error) {
       setAlignmentError(error instanceof Error ? error.message : "장면 음성을 내보내지 못했습니다.")
+    }
+  }
+
+  const previewNarration = async (entry: HistoryEntry) => {
+    if (!entry.scenes?.length) return
+    setIsExporting(true)
+    try {
+      const wav = await readWav(entry.audio)
+      const compact = compactNarration(wav, narrationCuts(wav, entry.scenes, trimSilence))
+      openEntry(entry, true, compact.audio)
+    } catch (error) {
+      setAlignmentError(error instanceof Error ? error.message : "내레이션 미리보기에 실패했습니다.")
+    } finally {
+      setIsExporting(false)
     }
   }
 
@@ -720,15 +737,23 @@ export default function SpeechSynthesis() {
                 {isAligning ? "정렬 중..." : "현재 음성 정렬"}
               </button>
             </div>
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={trimSilence} disabled={busy} onChange={(e) => setTrimSilence(e.target.checked)} />
+              장면 앞뒤의 긴 무음 줄이기 (내레이션용)
+            </label>
+            <p className="text-xs text-gray-500 dark:text-gray-400">발화 타임스탬프 밖의 조용한 구간만 제거합니다. 문장 앞 약 80ms, 뒤 약 160ms의 여유를 목표로 하며 소리가 감지되면 보존합니다. 원본은 변경되지 않습니다.</p>
             {alignmentError && <p role="alert" className="break-words text-xs text-red-600 dark:text-red-400">{alignmentError}</p>}
             {currentEntry?.scenes && (
               <>
                 <p className="text-xs text-gray-500 dark:text-gray-400">정렬된 장면 {currentEntry.scenes.length}개 · 발화 누락이나 오발음은 직접 확인해 주세요.</p>
                 <div className="flex flex-wrap gap-2">
+                  <button type="button" disabled={busy} className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs disabled:opacity-50" onClick={() => void previewNarration(currentEntry)}>편집본 미리듣기</button>
+                  <button type="button" disabled={busy} className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs disabled:opacity-50" onClick={() => openEntry(currentEntry, true)}>원본 미리듣기</button>
                   <button type="button" disabled={busy} className="rounded bg-sky-600 px-2 py-1 text-xs text-white disabled:opacity-50" onClick={() => void exportAll(currentEntry)}>{isExporting ? "ZIP 생성 중..." : "전체 ZIP 다운로드"}</button>
-                  <button type="button" className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => downloadBlob(new Blob([makeSrt(currentEntry.scenes ?? [])], { type: "text/plain;charset=utf-8" }), "narration.srt")}>SRT 다운로드</button>
-                  <button type="button" className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => downloadBlob(new Blob([JSON.stringify({ request: currentEntry.request, language: currentEntry.alignmentLanguage, scenes: currentEntry.scenes }, null, 2)], { type: "application/json" }), "narration.json")}>타임스탬프 JSON</button>
+                  <button type="button" className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => downloadBlob(new Blob([makeSrt(currentEntry.scenes ?? [])], { type: "text/plain;charset=utf-8" }), "narration.srt")}>원본 SRT</button>
+                  <button type="button" className="rounded border border-gray-200 dark:border-gray-700 px-2 py-1 text-xs" onClick={() => downloadBlob(new Blob([JSON.stringify({ request: currentEntry.request, language: currentEntry.alignmentLanguage, scenes: currentEntry.scenes }, null, 2)], { type: "application/json" }), "narration.json")}>원본 타임스탬프 JSON</button>
                 </div>
+                <p className="text-xs text-gray-500 dark:text-gray-400">편집본 WAV와 시간 보정된 SRT/JSON은 전체 ZIP에 포함됩니다. 아래 표시 시간은 원본 음성 기준입니다.</p>
                 <div className="space-y-2">
                   {currentEntry.scenes.map((scene, index) => (
                     <div key={index} className="flex items-start gap-2 border-t border-gray-200 dark:border-gray-700 pt-2">
@@ -1165,6 +1190,7 @@ export default function SpeechSynthesis() {
           <div className="flex flex-col justify-between h-full flex-1 px-4 py-2">
             <div className="flex items-center justify-between w-full">
               <div className="text-sm">
+                {previewTrimmed && <span className="mr-2 text-xs text-sky-600 dark:text-sky-400">편집본</span>}
                 {lastRequest ? (lastRequest.voice ?? "참조 음성") : selectedVoice}: {(lastRequest?.input ?? text).length > 20 ? (lastRequest?.input ?? text).substring(0, 20) + "..." : (lastRequest?.input ?? text)}
                 {lastSeed !== undefined && <span className="ml-2 text-xs text-gray-500 dark:text-gray-400">시드: {lastSeed}</span>}
               </div>
