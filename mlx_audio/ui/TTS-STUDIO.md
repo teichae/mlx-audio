@@ -153,6 +153,45 @@ MCP 및 FCPXML 자동 생성은 아직 구현하지 않았습니다.
 
 Instruct: Speak with bright, lively energy, expressive intonation and a brisk but clearly articulated pace. Sound excited without shouting.
 
+### 기본 음성 프로필 목록 (12개)
+
+모든 기본 프로필은 위 모델, 언어, 시드, 샘플링 및 분할 설정을 공유합니다.
+화자와 Instruct만 달라집니다. 기존 `gaming-sohee`는 변경하지 않았습니다.
+신규 프리셋의 발음, 실제 억양 및 생성 안정성은 별도 청취 테스트가 필요합니다.
+
+| 프로필 | 화자 | 용도 |
+|---|---|---|
+| gaming-sohee | sohee | 기존 검증된 활기찬 게임 소개 |
+| gaming-shorts | sohee | 짧고 빠른 숏폼, 초반 훅과 핵심 강조 |
+| gaming-longform | sohee | 자연스럽고 친근한 장시간 게임 소개 |
+| gaming-sale | sohee | 할인율, 가격, 날짜, 게임명 명료하게 전달 |
+| gaming-review | sohee | 장단점을 균형 있게 설명하는 리뷰 |
+| gaming-hype | sohee | 역동적인 트레일러 스타일 |
+| camera-news | sohee | 차분하고 신뢰감 있는 카메라 뉴스 및 루머 |
+| camera-review | sohee | 친근한 카메라·렌즈 사용기 및 비교 |
+| tech-explainer | sohee | 기술 및 개발 개념 설명 |
+| documentary | sohee | 차분하고 몰입감 있는 다큐멘터리 |
+| gaming-ryan | ryan | 한국어 남성 게임 진행자 (실험적) |
+| news-aiden | aiden | 한국어 남성 기술 뉴스 (실험적) |
+
+Ryan과 Aiden은 영어 네이티브 화자이므로 한국어 발음이나 억양이
+부자연스러울 수 있습니다. 한국어의 기본 선택은 Sohee를 권장합니다.
+신규 기본 이름과 이미 저장한 사용자 프로필이 겹치면 기존 사용자
+프로필을 우선합니다. 기존 기본 프로필 `gaming-sohee`는 예약 이름입니다.
+기본 이름 또는 이미 존재하는 이름으로 POST하면 HTTP 409를 반환합니다.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/audio/voice-profiles | python3 -m json.tool
+
+python3 scripts/narration_client.py \
+  --script-file script.txt \
+  --profile gaming-shorts \
+  --max-retries 0 \
+  --output ./output/shorts-test.zip
+```
+
+같은 대본을 여러 프로필에서 테스트할 때는 서로 다른 ZIP 경로를 사용하세요.
+
 ### 작업 실행
 
 ```bash
