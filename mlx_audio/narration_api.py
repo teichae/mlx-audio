@@ -54,6 +54,63 @@ BUILTIN = VoiceProfile(
 )
 
 
+# Keep the tested decoding parameters identical across presets. Style is
+# controlled with Instruct, not by lowering temperature. Ryan/Aiden are
+# English-native speakers and their Korean pronunciation is experimental.
+BUILTIN_PROFILES = {
+    profile.name: profile
+    for profile in (
+        BUILTIN,
+        VoiceProfile(
+            name="gaming-shorts",
+            instruct="Speak like a lively Korean short-form gaming presenter. Open with a compelling hook, maintain a brisk rhythm, emphasize surprising features and important words, and finish with a clear punch. Keep articulation crisp and avoid shouting or exaggerated reactions.",
+        ),
+        VoiceProfile(
+            name="gaming-longform",
+            instruct="Speak like a friendly Korean gaming channel host. Use a natural conversational rhythm, moderate pace, warm engaging tone, and subtle changes in intonation. Pause briefly at sentence boundaries. Explain details clearly without sounding like an advertisement.",
+        ),
+        VoiceProfile(
+            name="gaming-sale",
+            instruct="Present game sale information in a bright, confident, informative tone. Clearly articulate game names, prices, discount percentages and dates. Give important numbers natural emphasis, maintain a brisk but understandable pace, and avoid exaggerated sales hype.",
+        ),
+        VoiceProfile(
+            name="gaming-review",
+            instruct="Speak like a thoughtful Korean game reviewer. Use a relaxed, expressive conversational tone, balanced pacing and nuanced emphasis. Sound genuinely interested when discussing strengths and measured when discussing drawbacks. Avoid overacting.",
+        ),
+        VoiceProfile(
+            name="gaming-hype",
+            instruct="Deliver an energetic gaming trailer-style narration with rising excitement, dynamic intonation and confident emphasis on action and discovery. Keep the speech intelligible, controlled and natural. Do not scream, whisper, sing or add sound effects.",
+        ),
+        VoiceProfile(
+            name="camera-news",
+            instruct="Speak like a professional Korean camera and technology news presenter. Use a calm, neutral and credible tone with steady pacing, clean pronunciation and restrained emphasis. Articulate camera names, lens specifications, numbers and dates precisely. Distinguish confirmed facts from rumors through measured delivery, without dramatization.",
+        ),
+        VoiceProfile(
+            name="camera-review",
+            instruct="Speak like a knowledgeable and approachable Korean photography equipment reviewer. Use warm, natural conversation, moderate pacing and clear technical pronunciation. Emphasize practical differences, shooting experience and important specifications without sounding promotional.",
+        ),
+        VoiceProfile(
+            name="tech-explainer",
+            instruct="Speak like a patient Korean technology educator. Use a clear, confident and friendly tone, steady moderate pacing and brief natural pauses between ideas. Pronounce technical terms and numbers carefully, and emphasize cause and effect without sounding robotic.",
+        ),
+        VoiceProfile(
+            name="documentary",
+            instruct="Narrate in a composed, immersive documentary style. Use a warm, understated and reflective tone with deliberate pacing, natural breathing and gentle emphasis. Maintain clarity and emotional restraint, avoiding whispers or theatrical exaggeration.",
+        ),
+        VoiceProfile(
+            name="gaming-ryan",
+            voice="ryan",
+            instruct="Speak in clear natural Korean as an engaging male gaming presenter. Maintain a confident conversational rhythm, lively but controlled energy and precise articulation. Avoid exaggerated accents, shouting and added sound effects.",
+        ),
+        VoiceProfile(
+            name="news-aiden",
+            voice="aiden",
+            instruct="Speak in clear natural Korean as a male technology news presenter. Use a composed, neutral and professional tone, moderate pacing and precise pronunciation of names, technical terms and numbers. Avoid exaggerated emotions.",
+        ),
+    )
+}
+
+
 class NarrationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project_name: str = Field(default="narration", min_length=1, max_length=120)
@@ -132,10 +189,13 @@ class NarrationService:
         return path
 
     async def list_profiles(self) -> dict:
-        profiles = [BUILTIN.model_dump()]
+        # Preserve custom profiles created before new built-in names were added.
+        profiles = dict(BUILTIN_PROFILES)
         for path in sorted(self.profile_dir().glob("*.json")):
-            profiles.append(VoiceProfile.model_validate_json(path.read_text(encoding="utf-8")).model_dump())
-        return {"data": profiles}
+            profile = VoiceProfile.model_validate_json(path.read_text(encoding="utf-8"))
+            if profile.name != BUILTIN.name:
+                profiles[profile.name] = profile
+        return {"data": [profile.model_dump() for profile in profiles.values()]}
 
     async def get_profile(self, name: str) -> VoiceProfile:
         if name == BUILTIN.name:
@@ -143,13 +203,15 @@ class NarrationService:
         if not re.fullmatch(PROFILE_PATTERN, name):
             raise HTTPException(404, "Voice profile not found")
         path = self.profile_dir() / f"{name}.json"
-        if not path.is_file():
-            raise HTTPException(404, "Voice profile not found")
-        return VoiceProfile.model_validate_json(path.read_text(encoding="utf-8"))
+        if path.is_file():
+            return VoiceProfile.model_validate_json(path.read_text(encoding="utf-8"))
+        if name in BUILTIN_PROFILES:
+            return BUILTIN_PROFILES[name]
+        raise HTTPException(404, "Voice profile not found")
 
     async def create_profile(self, profile: VoiceProfile) -> VoiceProfile:
         path = self.profile_dir() / f"{profile.name}.json"
-        if profile.name == BUILTIN.name or path.exists():
+        if profile.name in BUILTIN_PROFILES or path.exists():
             raise HTTPException(409, "Voice profile already exists")
         if "0.6B" in profile.model and profile.instruct.strip():
             raise HTTPException(422, "0.6B CustomVoice does not support instruct")
