@@ -7,8 +7,8 @@ import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } f
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import {
   alignScenes, compactNarration, deleteHistory, downloadBlob, exportNarration, listHistory, makeSrt, narrationCuts,
-  describeChunks, describeWav, joinGeneratedWavs, planScript, readWav, requestAlignment, saveHistory, sliceWav, speechText, splitScript,
-  type DebugEvent, type HistoryEntry, type SpeechRequestPayload, type WavInfo, type Scene,
+  describeChunks, describeWav, generateWithRecovery, joinGeneratedWavs, planScript, readWav, requestAlignment, saveHistory, sliceWav, speechText, splitScript, SpeechLimitError,
+  type DebugEvent, type HistoryEntry, type SpeechRequestPayload, type Scene,
 } from "./tts-studio"
 
 // Custom range input component with colored progress
@@ -181,6 +181,8 @@ export default function SpeechSynthesis() {
   const [autoAlign, setAutoAlign] = useState(false)
   const [generationMode, setGenerationMode] = useState<"full" | "chunk">("chunk")
   const [chunkLines, setChunkLines] = useState(2)
+  const [maxAudioTokens, setMaxAudioTokens] = useState(512)
+  const [retryLimit, setRetryLimit] = useState(2)
   const [generationProgress, setGenerationProgress] = useState("")
   const [debugEnabled, setDebugEnabled] = useState(false)
   const [debugEvents, setDebugEvents] = useState<DebugEvent[]>([])
@@ -311,6 +313,8 @@ export default function SpeechSynthesis() {
     setReference(entry.reference)
     setGenerationMode(entry.generation?.mode ?? "full")
     setChunkLines(entry.generation?.maxLines ?? 2)
+    setMaxAudioTokens(request.max_tokens ?? 512)
+    setRetryLimit(entry.generation?.retryLimit ?? 2)
     setAdvanced({
       randomSeed: request.seed === undefined,
       seed: String(request.seed ?? 42),
@@ -620,6 +624,7 @@ export default function SpeechSynthesis() {
           top_k: advanced.topK,
           repetition_penalty: advanced.repetitionPenalty,
         } : {}),
+        ...(isQwen ? { require_eos: true, max_tokens: maxAudioTokens } : {}),
         ...(debugEnabled ? { verbose: true } : {}),
         response_format: "wav",
       }
@@ -631,18 +636,12 @@ export default function SpeechSynthesis() {
         mode, maxLines: chunkLines, groups, request: payload, endpoint,
         reference: isCloning && reference ? { name: reference.name, bytes: reference.audio.size, textChars: reference.text.length } : null,
       })
-      const generated: { wav: WavInfo; request: SpeechRequestPayload; sceneTexts: string[] }[] = []
-      let failure: string | null = null
-      for (let i = 0; i < groups.length; i++) {
-        const sceneTexts = groups[i]
-        const chunkRequest: SpeechRequestPayload = {
-          ...payload,
-          input: isQwen ? speechText(sceneTexts) : text,
-        }
-        setGenerationProgress("음성 생성 " + (i + 1) + "/" + groups.length)
-        const chunkStartedAt = performance.now()
-        recordDebug("tts.request", { chunk: i + 1, total: groups.length, request: chunkRequest })
-        try {
+      const { generated, attempts, completedGroups, failure } = await generateWithRecovery(
+        groups, payload, isQwen ? retryLimit : 0, isQwen && retryLimit > 0,
+        async (chunkRequest, group, attempt, fallback) => {
+          setGenerationProgress("음성 생성 " + group + "/" + groups.length + (fallback ? " · 한 줄 생성" : "") + (attempt > 1 ? " · 재시도 " + (attempt - 1) : ""))
+          const chunkStartedAt = performance.now()
+          recordDebug("tts.request", { chunk: group, total: groups.length, attempt, fallback, request: chunkRequest })
           let response: Response
           if (isCloning && reference) {
             const body = new FormData()
@@ -657,23 +656,31 @@ export default function SpeechSynthesis() {
             })
           }
           const requestId = response.headers.get("X-MLX-Request-ID")
-          recordDebug("tts.response", { chunk: i + 1, status: response.status, requestId, contentType: response.headers.get("content-type"), headersMs: Math.round(performance.now() - chunkStartedAt) })
+          recordDebug("tts.response", { chunk: group, attempt, fallback, status: response.status, requestId, contentType: response.headers.get("content-type"), headersMs: Math.round(performance.now() - chunkStartedAt) })
           if (!response.ok) {
             const detail = await response.text()
+            let errorCode: string | undefined
+            try { errorCode = JSON.parse(detail)?.detail?.code } catch { /* Non-JSON HTTP error. */ }
+            if (response.status === 422 && errorCode === "generation_limit_exceeded") {
+              throw new SpeechLimitError("EOS 미발생 · 최대 " + chunkRequest.max_tokens + " 토큰 도달", requestId)
+            }
             throw new Error("API 요청 실패 (HTTP " + response.status + "): " + detail.slice(0, 500))
           }
           const blob = await response.blob()
           if (!blob.size) throw new Error("서버에서 빈 음성 파일을 반환했습니다.")
           const wav = await readWav(blob)
-          recordDebug("tts.wav", { chunk: i + 1, requestId, elapsedMs: Math.round(performance.now() - chunkStartedAt), wav: describeWav(wav), exceedsAlignmentLimit: wav.duration > 300 })
-          generated.push({ wav, request: chunkRequest, sceneTexts })
-        } catch (error) {
-          failure = "분할 " + (i + 1) + "/" + groups.length + " 생성 실패: " + (error instanceof Error ? error.message : String(error))
-          recordDebug("tts.error", { chunk: i + 1, error: failure })
-          if (!generated.length) throw new Error(failure)
-          break
-        }
-      }
+          recordDebug("tts.wav", { chunk: group, attempt, fallback, requestId, elapsedMs: Math.round(performance.now() - chunkStartedAt), wav: describeWav(wav), exceedsAlignmentLimit: wav.duration > 300 })
+          // Defensive check for an older backend ignoring require_eos.
+          // The strict backend normally rejects before decoding.
+          if (chunkRequest.require_eos && chunkRequest.max_tokens && wav.duration >= chunkRequest.max_tokens / 12.5 - 0.001) {
+            throw new SpeechLimitError("생성 음성이 토큰 상한에 도달했습니다. 백엔드 업데이트 여부를 확인하세요.", requestId)
+          }
+          if (chunkRequest.require_eos && wav.duration > 300) throw new SpeechLimitError("생성 음성이 5분을 초과합니다.", requestId)
+          return { wav, requestId }
+        },
+        (attempt) => recordDebug("tts.attempt", attempt),
+      )
+      if (!generated.length) throw new Error(failure ?? "음성 생성에 실패했습니다.")
       const { audio, chunks } = joinGeneratedWavs(generated)
       if (debugEnabled) {
         const merged = await readWav(audio)
@@ -692,7 +699,7 @@ export default function SpeechSynthesis() {
         request: payload,
         audio,
         favorite: false,
-        generation: { mode, maxLines: chunkLines, complete: failure === null, totalChunks: groups.length, chunks },
+        generation: { mode, maxLines: chunkLines, complete: failure === null, totalChunks: groups.length, completedGroups, retryLimit: isQwen ? retryLimit : 0, attempts, chunks },
         ...(isCloning && reference ? { reference: { ...reference, text: reference.text.trim() } } : {}),
       }
       openEntry(entry, !autoAlign && !failure)
@@ -855,12 +862,27 @@ export default function SpeechSynthesis() {
                     <span className="text-xs text-gray-500">예상 {Math.ceil(splitScript(text).length / chunkLines)}회</span>
                   </div>
                 )}
-                <p className="text-xs text-gray-500 dark:text-gray-400">줄바꿈은 장면 구분에만 사용하고, Qwen에는 공백으로 연결한 대본을 전달합니다. 동일 참조 음성과 시드·샘플링 설정을 유지하면서 순차 생성합니다.</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label htmlFor="audio-token-limit" className="text-xs">분할당 최대 오디오 토큰</label>
+                  <select id="audio-token-limit" value={maxAudioTokens} disabled={busy} onChange={(e) => setMaxAudioTokens(Number(e.target.value))} className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs">
+                    {[128, 256, 512, 1024, 2048, 4096, 8192].map((n) => <option key={n} value={n}>{n} · 약 {(n / 12.5).toFixed(2)}초</option>)}
+                  </select>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label htmlFor="speech-retries" className="text-xs">EOS 실패 자동 재시도</label>
+                  <select id="speech-retries" value={retryLimit} disabled={busy} onChange={(e) => setRetryLimit(Number(e.target.value))} className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs">
+                    <option value={0}>사용 안 함</option>
+                    {[1, 2, 3].map((n) => <option key={n} value={n}>{n}회</option>)}
+                  </select>
+                </div>
+                <p className="text-xs text-gray-500 dark:text-gray-400">EOS 없이 토큰 상한에 도달하면 디코딩하지 않고 실패 처리합니다. 재시도 시 시드가 변경되고, 두 번째 재시도부터 샘플링을 조정할 수 있습니다. 계속 실패하면 한 줄씩 생성합니다. 참조 음성과 스타일은 유지하되 음색·억양이 달라질 수 있습니다.</p>
+                <p className="text-xs text-gray-500 dark:text-gray-400">줄바꿈은 장면 구분에만 사용하고 Qwen에는 공백으로 연결한 대본을 전달합니다.</p>
               </div>
             )}
             <p className="text-xs text-gray-500 dark:text-gray-400">장면별 대본을 한 줄씩 입력하세요. 빈 줄은 무시하고, 한 줄이면 문장 부호와 공백을 기준으로 나눕니다. 한국어 정렬에는 soynlp가 필요합니다. 분할 음성당 최대 5분.</p>
             {generationProgress && <p role="status" className="text-xs text-sky-600 dark:text-sky-400">{generationProgress}</p>}
-            {currentEntry?.generation && !currentEntry.generation.complete && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">부분 생성된 음성: {currentEntry.generation.chunks.length}/{currentEntry.generation.totalChunks}개 분할만 포함되어 있습니다.</p>}
+            {currentEntry?.generation?.attempts && <p className="text-xs text-gray-500 dark:text-gray-400">추론 요청 {currentEntry.generation.attempts.length}회 · EOS 실패 {currentEntry.generation.attempts.filter((attempt) => attempt.outcome === "limit").length}회 · 한 줄 Fallback {currentEntry.generation.attempts.filter((attempt) => attempt.fallback && attempt.outcome === "success").length}개</p>}
+            {currentEntry?.generation && !currentEntry.generation.complete && <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">부분 생성된 음성: 원래 분할 {currentEntry.generation.completedGroups ?? currentEntry.generation.chunks.length}/{currentEntry.generation.totalChunks}개 완료 · 저장된 WAV {currentEntry.generation.chunks.length}개.</p>}
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor="alignment-language" className="text-xs">정렬 언어</label>
               <select id="alignment-language" value={alignmentLanguage} disabled={busy} onChange={(e) => setAlignmentLanguage(e.target.value)} className="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 py-1 text-xs">
@@ -1311,7 +1333,7 @@ export default function SpeechSynthesis() {
                   <p className="text-xs text-gray-500">{new Date(entry.createdAt).toLocaleString("ko-KR")} · {(entry.elapsedMs / 1000).toFixed(1)}초 소요</p>
                   <p className="break-words text-sm">{entry.request.input.slice(0, 120)}{entry.request.input.length > 120 ? "..." : ""}</p>
                   <p className="break-all text-xs text-gray-500">{entry.request.model.split("/").pop()} · {entry.request.voice ?? "참조 음성"} · 시드 {entry.request.seed ?? "미지정"}</p>
-                  {entry.generation && <p className="text-xs text-gray-500">분할 {entry.generation.chunks.length}/{entry.generation.totalChunks} · {entry.generation.complete ? "생성 완료" : "부분 생성"}</p>}
+                  {entry.generation && <p className="text-xs text-gray-500">원래 분할 {entry.generation.completedGroups ?? entry.generation.chunks.length}/{entry.generation.totalChunks} · WAV {entry.generation.chunks.length}개 · {entry.generation.complete ? "생성 완료" : "부분 생성"}</p>}
                   {entry.scenes && <p className="text-xs text-sky-600 dark:text-sky-400">정렬 완료 · 장면 {entry.scenes.length}개</p>}
                   <div className="flex flex-wrap gap-1 text-xs">
                     <button type="button" disabled={busy} className="rounded border px-2 py-1 disabled:opacity-50" onClick={() => openEntry(entry, true)}>재생</button>
