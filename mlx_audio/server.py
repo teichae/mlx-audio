@@ -13,6 +13,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 import time
 import uuid
 import webbrowser
@@ -40,7 +41,8 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from huggingface_hub.errors import RepositoryNotFoundError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.background import BackgroundTask
 
 from mlx_audio.audio_io import read as audio_read
 from mlx_audio.audio_io import write as audio_write
@@ -1106,6 +1108,74 @@ async def tts_speech(payload: SpeechRequest, request: Request):
         headers={
             "Content-Disposition": f"attachment; filename=speech.{payload.response_format}"
         },
+    )
+
+
+@app.post("/v1/audio/speech/clone")
+async def tts_speech_clone(
+    request: Request,
+    reference: UploadFile = File(...),
+    settings: str = Form(...),
+):
+    """Generate Qwen Base speech from an uploaded reference WAV.
+
+    The existing speech endpoint accepts server-side paths. This endpoint
+    instead accepts a browser upload and owns the temporary file lifecycle.
+    """
+    try:
+        payload = SpeechRequest.model_validate_json(settings)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    if payload.model != "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16":
+        raise HTTPException(status_code=400, detail="Select the supported Qwen Base model.")
+    if payload.voice is not None or payload.instruct is not None or payload.ref_audio is not None:
+        raise HTTPException(status_code=400, detail="Cloning requires a reference upload, without voice, instruct or a server path.")
+    if not payload.input.strip() or not payload.ref_text or not payload.ref_text.strip():
+        raise HTTPException(status_code=400, detail="Input and reference transcript are required.")
+    if payload.stream or payload.response_format != "wav":
+        raise HTTPException(status_code=400, detail="Use non-streaming WAV output.")
+
+    max_bytes = 20 * 1024 * 1024
+    try:
+        data = await reference.read(max_bytes + 1)
+    finally:
+        await reference.close()
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail="Reference WAV exceeds 20 MiB.")
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise HTTPException(status_code=400, detail="Reference must be a WAV file.")
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(data)
+        path = Path(tmp.name)
+    payload = payload.model_copy(update={"ref_audio": str(path)})
+    try:
+        await _preflight_model_load(payload.model, speech_request=payload)
+        handle = get_inference_broker().submit(
+            endpoint_kind="tts",
+            model_name=payload.model,
+            payload=SpeechTaskPayload(request=payload),
+            normalized_kwargs=payload.model_dump(exclude={"model"}, exclude_none=True),
+            stream=False,
+        )
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+    async def stream_and_cleanup():
+        try:
+            async for chunk in _stream_inference_results(handle, request):
+                yield chunk
+        finally:
+            handle.cancel()
+            path.unlink(missing_ok=True)
+
+    return StreamingResponse(
+        stream_and_cleanup(),
+        media_type="audio/wav",
+        headers={"Content-Disposition": "attachment; filename=speech.wav"},
+        background=BackgroundTask(path.unlink, missing_ok=True),
     )
 
 
