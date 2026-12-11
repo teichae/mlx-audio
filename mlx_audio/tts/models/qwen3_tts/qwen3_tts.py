@@ -2323,6 +2323,15 @@ class Model(nn.Module):
         # Honor the caller-provided max_tokens; matches the base generation path.
         # A text-length-derived cap could clip slow or expressive utterances.
         effective_max_tokens = max_tokens
+        if verbose:
+            print(
+                f"[QWEN-TTS-DEBUG] mode=icl start "
+                f"text_chars={len(text)} max_tokens={effective_max_tokens} "
+                f"temperature={temperature} top_k={top_k} top_p={top_p} "
+                f"repetition_penalty={repetition_penalty}",
+                flush=True,
+            )
+        reached_eos = False
 
         # Initialize cache
         cache = self.talker.make_cache()
@@ -2436,12 +2445,20 @@ class Model(nn.Module):
             mx.eval(input_embeds, is_eos)
 
             if is_eos.item():
+                reached_eos = True
                 break
 
             generated_token_ids.append(int(next_token[0, 0]))
             generated_codes.append(all_codes)
 
             pbar.update(1)
+            if verbose and len(generated_codes) % 250 == 0:
+                print(
+                    f"[QWEN-TTS-DEBUG] mode=icl progress "
+                    f"audio_tokens={len(generated_codes)}/{effective_max_tokens} "
+                    f"elapsed_seconds={time.time() - start_time:.2f}",
+                    flush=True,
+                )
 
             # Streaming: incrementally decode only new tokens
             if stream and len(generated_codes) - decoded_tokens >= streaming_chunk_size:
@@ -2539,6 +2556,14 @@ class Model(nn.Module):
             mx.clear_cache()
             return
 
+        if verbose:
+            print(
+                f"[QWEN-TTS-DEBUG] mode=icl stop "
+                f"reason={'eos' if reached_eos else 'max_tokens'} "
+                f"audio_tokens={len(generated_codes)} "
+                f"elapsed_seconds={time.time() - start_time:.2f}",
+                flush=True,
+            )
         if not generated_codes:
             mx.clear_cache()
             return
@@ -2577,6 +2602,14 @@ class Model(nn.Module):
         token_count = len(generated_codes)
 
         duration_seconds = samples / self.sample_rate
+        if verbose:
+            print(
+                f"[QWEN-TTS-DEBUG] mode=icl decoded "
+                f"samples={samples} sample_rate={self.sample_rate} "
+                f"duration_seconds={duration_seconds:.3f} "
+                f"valid_len={valid_len}",
+                flush=True,
+            )
         rtf = duration_seconds / elapsed_time if elapsed_time > 0 else 0
 
         yield GenerationResult(
@@ -2638,6 +2671,15 @@ class Model(nn.Module):
         # Honor the caller-provided max_tokens; matches the base generation path.
         # A text-length-derived cap could clip slow or expressive utterances.
         effective_max_tokens = max_tokens
+        if verbose:
+            print(
+                f"[QWEN-TTS-DEBUG] mode=custom_or_design start "
+                f"text_chars={len(text)} max_tokens={effective_max_tokens} "
+                f"temperature={temperature} top_k={top_k} top_p={top_p} "
+                f"repetition_penalty={repetition_penalty}",
+                flush=True,
+            )
+        reached_eos = False
 
         # Initialize cache
         cache = self.talker.make_cache()
@@ -2743,12 +2785,20 @@ class Model(nn.Module):
             mx.eval(input_embeds, is_eos)
 
             if is_eos.item():
+                reached_eos = True
                 break
 
             generated_token_ids.append(int(next_token[0, 0]))
             generated_codes.append(all_codes)
 
             pbar.update(1)
+            if verbose and len(generated_codes) % 250 == 0:
+                print(
+                    f"[QWEN-TTS-DEBUG] mode=custom_or_design progress "
+                    f"audio_tokens={len(generated_codes)}/{effective_max_tokens} "
+                    f"elapsed_seconds={time.time() - start_time:.2f}",
+                    flush=True,
+                )
 
             # Streaming: incrementally decode only new tokens
             if stream and len(generated_codes) - decoded_tokens >= streaming_chunk_size:
@@ -2846,6 +2896,14 @@ class Model(nn.Module):
             mx.clear_cache()
             return
 
+        if verbose:
+            print(
+                f"[QWEN-TTS-DEBUG] mode=custom_or_design stop "
+                f"reason={'eos' if reached_eos else 'max_tokens'} "
+                f"audio_tokens={len(generated_codes)} "
+                f"elapsed_seconds={time.time() - start_time:.2f}",
+                flush=True,
+            )
         if not generated_codes:
             mx.clear_cache()
             return
@@ -2869,6 +2927,14 @@ class Model(nn.Module):
         token_count = len(generated_codes)
 
         duration_seconds = samples / self.sample_rate
+        if verbose:
+            print(
+                f"[QWEN-TTS-DEBUG] mode=custom_or_design decoded "
+                f"samples={samples} sample_rate={self.sample_rate} "
+                f"duration_seconds={duration_seconds:.3f} "
+                f"valid_len={valid_len}",
+                flush=True,
+            )
         rtf = duration_seconds / elapsed_time if elapsed_time > 0 else 0
 
         yield GenerationResult(
