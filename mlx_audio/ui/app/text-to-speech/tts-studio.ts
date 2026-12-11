@@ -21,6 +21,8 @@ export type HistoryEntry = {
   request: SpeechRequestPayload
   audio: Blob
   favorite: boolean
+  scenes?: Scene[]
+  alignmentLanguage?: string
   reference?: { audio: Blob; text: string; name: string }
 }
 
