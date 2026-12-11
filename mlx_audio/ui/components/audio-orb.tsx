@@ -38,7 +38,9 @@ function OrbMesh({ isListening, isProcessing, audioUrl }: AudioOrbProps) {
       // Set up audio analyzer if we're in a browser environment
       if (typeof window !== "undefined") {
         try {
-          const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)()
+          const AudioContextClass = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+          if (!AudioContextClass) throw new Error("Web Audio API is not available.")
+          const audioContext = new AudioContextClass()
           analyserRef.current = audioContext.createAnalyser()
           analyserRef.current.fftSize = 256
           const bufferLength = analyserRef.current.frequencyBinCount
@@ -142,36 +144,8 @@ function OrbMesh({ isListening, isProcessing, audioUrl }: AudioOrbProps) {
     return sum / (endIndex - startIndex + 1)
   }
 
-  // Reset sphere to original state
-  const resetSphere = () => {
-    if (!sphereRef.current) return
-
-    const geometry = sphereRef.current.geometry as THREE.BufferGeometry
-    const positions = geometry.attributes.position
-
-    for (let i = 0; i < positions.count; i++) {
-      if (i >= originalVertices.current.length) continue
-
-      const originalVertex = originalVertices.current[i]
-      positions.setXYZ(i, originalVertex.x, originalVertex.y, originalVertex.z)
-    }
-
-    positions.needsUpdate = true
-    geometry.computeVertexNormals()
-
-    // Reset colors
-    const sphereMaterial = sphereRef.current.material as MeshPhongMaterial
-    sphereMaterial.color.set(0x0088ff)
-    sphereMaterial.emissive.set(0x222222)
-
-    if (glowRef.current) {
-      const glowMaterial = glowRef.current.material as MeshBasicMaterial
-      glowMaterial.color.set(0x0088ff)
-    }
-  }
-
   // Animation loop
-  useFrame((state, delta) => {
+  useFrame((state) => {
     if (!sphereRef.current || !glowRef.current || originalVertices.current.length === 0) return
 
     try {
