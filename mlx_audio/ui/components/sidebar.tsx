@@ -21,7 +21,7 @@ export function Sidebar({ activePage = "home" }: SidebarProps) {
           }`}
         >
           <FileAudio className="h-5 w-5" />
-          <span>Text to Speech</span>
+          <span>텍스트 음성 변환</span>
         </Link>
 
         <Link
