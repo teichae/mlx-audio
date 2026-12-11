@@ -6,8 +6,9 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
-from mlx_audio.narration import PCM, align_scenes, compact_narration, narration_cuts, split_script
-from mlx_audio.narration_api import NarrationRequest, NarrationService, TokenLimitError, VoiceProfile
+from fastapi import HTTPException
+from mlx_audio.narration import PCM, align_scenes, compact_narration, narration_cuts, split_script, write_json
+from mlx_audio.narration_api import BUILTIN_PROFILES, NarrationRequest, NarrationService, TokenLimitError, VoiceProfile
 
 
 def wav_for(text):
@@ -68,6 +69,31 @@ class JobTest(unittest.IsolatedAsyncioTestCase):
         job_id = response["job_id"]
         await service.tasks[job_id]
         return service, await service.status(job_id), await service.result(job_id)
+
+    async def test_builtin_profiles_and_custom_collision(self):
+        async def speech(request):
+            self.fail("Listing profiles must not load or generate audio")
+        service = NarrationService(speech, mock_align, self.root)
+        profiles = (await service.list_profiles())["data"]
+        self.assertEqual(len(profiles), 12)
+        self.assertEqual(len({p["name"] for p in profiles}), 12)
+        expected = {"seed": 42, "temperature": 0.95, "top_p": 0.95,
+                    "top_k": 40, "repetition_penalty": 1.0, "max_tokens": 512,
+                    "chunk_lines": 2, "lang_code": "korean"}
+        for profile in profiles:
+            self.assertTrue(profile["instruct"])
+            self.assertEqual({key: profile[key] for key in expected}, expected)
+            self.assertEqual((await service.get_profile(profile["name"])).model_dump(), profile)
+        self.assertEqual(BUILTIN_PROFILES["gaming-ryan"].voice, "ryan")
+        self.assertEqual(BUILTIN_PROFILES["news-aiden"].voice, "aiden")
+        with self.assertRaises(HTTPException) as caught:
+            await service.create_profile(VoiceProfile(name="camera-news"))
+        self.assertEqual(caught.exception.status_code, 409)
+        custom = VoiceProfile(name="camera-news", seed=123)
+        write_json(service.profile_dir() / "camera-news.json", custom.model_dump())
+        self.assertEqual((await service.get_profile("camera-news")).seed, 123)
+        matching = [p for p in (await service.list_profiles())["data"] if p["name"] == "camera-news"]
+        self.assertEqual(matching, [custom.model_dump()])
 
     async def test_success_and_persistent_profile(self):
         async def speech(request):
