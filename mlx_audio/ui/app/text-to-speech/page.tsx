@@ -5,7 +5,6 @@ import type React from "react"
 import { useState, useRef, useEffect } from "react"
 import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } from "lucide-react"
 import { LayoutWrapper } from "@/components/layout-wrapper"
-import { VoiceSelection } from "@/components/voice-selection"
 
 // Custom range input component with colored progress
 function RangeInput({
@@ -48,6 +47,48 @@ function RangeInput({
   )
 }
 
+// The language and speaker IDs below match the published Qwen3-TTS
+// CustomVoice configuration. Other TTS families use their own IDs.
+const QWEN_CUSTOM_VOICE = "mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit"
+const QWEN_LANGUAGES = [
+  { code: "korean", label: "한국어 (Korean)" },
+  { code: "english", label: "English" },
+  { code: "chinese", label: "中文 (Mandarin)" },
+  { code: "japanese", label: "日本語 (Japanese)" },
+  { code: "german", label: "Deutsch (German)" },
+  { code: "french", label: "Français (French)" },
+  { code: "spanish", label: "Español (Spanish)" },
+  { code: "italian", label: "Italiano (Italian)" },
+  { code: "portuguese", label: "Português (Portuguese)" },
+  { code: "russian", label: "Русский (Russian)" },
+  { code: "auto", label: "Auto" },
+]
+const QWEN_VOICES = [
+  { code: "sohee", label: "Sohee (Korean, Female)" },
+  { code: "ryan", label: "Ryan (English, Male)" },
+  { code: "aiden", label: "Aiden (English, Male)" },
+  { code: "vivian", label: "Vivian (Chinese, Female)" },
+  { code: "serena", label: "Serena (Chinese, Female)" },
+  { code: "uncle_fu", label: "Uncle Fu (Chinese, Male)" },
+  { code: "dylan", label: "Dylan (Beijing, Male)" },
+  { code: "eric", label: "Eric (Sichuan, Male)" },
+  { code: "ono_anna", label: "Ono Anna (Japanese, Female)" },
+]
+const QWEN_NATIVE_DEFAULTS: Record<string, string> = {
+  korean: "sohee",
+  english: "ryan",
+  chinese: "vivian",
+  japanese: "ono_anna",
+}
+
+function defaultVoice(model: string, language: string): string {
+  if (model === QWEN_CUSTOM_VOICE) return QWEN_NATIVE_DEFAULTS[language] || "sohee"
+  if (model.toLowerCase().includes("kokoro")) {
+    return language === "z" ? "zf_xiaobei" : language === "b" ? "bf_emma" : "af_heart"
+  }
+  return "conversational_a"
+}
+
 export default function SpeechSynthesis() {
   const [text, setText] = useState("But I also have other interests, such as playing tic-tac-toe.")
   const [isPlaying, setIsPlaying] = useState(false)
@@ -56,11 +97,13 @@ export default function SpeechSynthesis() {
   const [pitch, setPitch] = useState(0)
   const [volume, setVolume] = useState(1)
   const [currentTime, setCurrentTime] = useState("00:00")
-  const [duration, setDuration] = useState("00:04")
+  const [duration, setDuration] = useState("00:00")
+  const [hasAudio, setHasAudio] = useState(false)
+  const [generationError, setGenerationError] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<"settings" | "history">("settings")
   const [baseModel, setBaseModel] = useState("Marvis-AI/marvis-tts-100m-v0.2")
   const [quantization, setQuantization] = useState("6bit")
-  const LANGUAGES = [
+  const KOKORO_LANGUAGES = [
     { code: "a", label: "English-US" },
     { code: "b", label: "English-GB" },
     { code: "z", label: "中文 (Mandarin)" },
@@ -92,6 +135,7 @@ export default function SpeechSynthesis() {
   const [selectedVoice, setSelectedVoice] = useState("conversational_a")
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const audioUrlRef = useRef<string | null>(null)
 
   // Helper function to check if the model is a Marvis model
   const isMarvisModel = (modelName: string) => {
@@ -121,15 +165,24 @@ export default function SpeechSynthesis() {
   // Get the current full model name
   const model = getFullModelName()
 
-  // Keep the selected voice in sync with model / language changes
+  const isQwen = baseModel === QWEN_CUSTOM_VOICE
+  const isKokoro = model.toLowerCase().includes("kokoro")
+  const languages = isQwen ? QWEN_LANGUAGES : KOKORO_LANGUAGES
+  const kokoroVoices: Record<string, { code: string; label: string }[]> = {
+    a: AM_VOICES, b: GB_VOICES, z: ZH_VOICES,
+  }
+  const voices = isQwen ? QWEN_VOICES : (kokoroVoices[langCode] || AM_VOICES)
+
   useEffect(() => {
-    const m = model.toLowerCase()
-    if (m.includes("kokoro")) {
-      setSelectedVoice(langCode === "z" ? "zf_xiaobei" : langCode === "b" ? "bf_emma" : "af_heart")
-    } else if (m.includes("marvis")) {
-      setSelectedVoice("conversational_a")
+    return () => {
+      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current)
     }
-  }, [langCode, model])
+  }, [])
+
+  const handleLanguageChange = (language: string) => {
+    setLangCode(language)
+    setSelectedVoice(defaultVoice(baseModel, language))
+  }
 
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     setText(e.target.value)
@@ -137,6 +190,9 @@ export default function SpeechSynthesis() {
 
   const handleModelChange = (newModel: string) => {
     setBaseModel(newModel)
+    const language = newModel === QWEN_CUSTOM_VOICE ? "korean" : "a"
+    setLangCode(language)
+    setSelectedVoice(defaultVoice(newModel, language))
     // Set default quantization based on available options
     if (isMarvisModel(newModel)) {
       const availableQuants = getAvailableQuantizations(newModel)
@@ -149,24 +205,24 @@ export default function SpeechSynthesis() {
   }
 
   const handlePlayPause = () => {
-    if (!audioRef.current || !audioRef.current.src || audioRef.current.src === window.location.href) {
-      // If no audio is loaded, or src is not a valid audio source, try to generate first.
-      // This can happen if the user clicks play before generating or after an error.
-      handleGenerate()
+    if (isGenerating) return
+    const audio = audioRef.current
+    if (!audio || !audioUrlRef.current) {
+      void handleGenerate()
       return
     }
-
-    if (isPlaying) {
-      audioRef.current?.pause()
+    if (audio.paused) {
+      void audio.play().catch(() => setGenerationError("Unable to play audio."))
     } else {
-      audioRef.current?.play()
+      audio.pause()
     }
-    setIsPlaying(!isPlaying)
   }
 
   const handleGenerate = async () => {
-    if (!audioRef.current) return
+    if (!audioRef.current || isGenerating || !text.trim()) return
     setIsGenerating(true)
+    setGenerationError(null)
+    audioRef.current.pause()
 
     const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || 'http://localhost';
     const API_PORT = process.env.NEXT_PUBLIC_API_PORT || '8000';
@@ -178,52 +234,67 @@ export default function SpeechSynthesis() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model: model, // Or the specific model identifier if different
+          model,
           input: text,
           voice: selectedVoice,
-          speed: speed,
-          ...(model.toLowerCase().includes("kokoro") ? { lang_code: langCode } : {}),
+          ...(isQwen ? {} : { speed }),
+          ...(isKokoro || isQwen ? { lang_code: langCode } : {}),
+          response_format: "wav",
         }),
       })
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`)
+        const detail = await response.text()
+        throw new Error(`HTTP ${response.status}: ${detail.slice(0, 500)}`)
       }
 
       const blob = await response.blob()
+      if (!blob.size) throw new Error("The server returned empty audio.")
+      const audio = audioRef.current
+      if (!audio) return
       const audioUrl = URL.createObjectURL(blob)
-      audioRef.current.src = audioUrl
+      const previousUrl = audioUrlRef.current
+      audioUrlRef.current = audioUrl
+      setHasAudio(true)
+      setDuration("00:00")
+      setCurrentTime("00:00")
 
-      audioRef.current.onloadedmetadata = () => {
-        setDuration(formatTime(Math.floor(audioRef.current?.duration || 0)))
+      audio.onloadedmetadata = () => {
+        setDuration(formatTime(Math.floor(audio.duration || 0)))
         setCurrentTime("00:00")
-        setIsPlaying(true)
-        audioRef.current?.play()
+        void audio.play().catch(() => {
+          // Autoplay may be blocked; the generated file remains available.
+          setIsPlaying(false)
+        })
       }
-
-      audioRef.current.ontimeupdate = () => {
-        setCurrentTime(formatTime(Math.floor(audioRef.current?.currentTime || 0)))
+      audio.onplay = () => setIsPlaying(true)
+      audio.onpause = () => setIsPlaying(false)
+      audio.ontimeupdate = () => {
+        setCurrentTime(formatTime(Math.floor(audio.currentTime || 0)))
       }
-
-      audioRef.current.onended = () => {
+      audio.onended = () => setIsPlaying(false)
+      audio.onerror = () => {
         setIsPlaying(false)
-        setCurrentTime("00:00")
-         // Revoke the object URL to free up resources
-        if (audioRef.current?.src.startsWith("blob:")) {
-          URL.revokeObjectURL(audioRef.current.src)
-        }
+        setGenerationError("Unable to decode the generated audio.")
       }
+      audio.src = audioUrl
+      if (previousUrl) URL.revokeObjectURL(previousUrl)
     } catch (error) {
       console.error("Error generating speech:", error)
-      // Handle error appropriately in the UI
+      setGenerationError(error instanceof Error ? error.message : "Speech generation failed.")
     } finally {
       setIsGenerating(false)
     }
   }
 
   const handleDownload = () => {
-    // In a real app, this would download the audio file
-    alert("Downloading audio...")
+    if (!audioUrlRef.current) return
+    const link = document.createElement("a")
+    link.href = audioUrlRef.current
+    link.download = "speech.wav"
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
   }
 
   const handleFeedback = (isPositive: boolean) => {
@@ -235,11 +306,9 @@ export default function SpeechSynthesis() {
   }
 
   const formatTime = (seconds: number) => {
-    return `00:${seconds.toString().padStart(2, "0")}`
-  }
-
-  const handleVoiceChange = (voice: string) => {
-    setSelectedVoice(voice)
+    if (!Number.isFinite(seconds) || seconds < 0) return "00:00"
+    const minutes = Math.floor(seconds / 60)
+    return `${minutes.toString().padStart(2, "0")}:${(seconds % 60).toString().padStart(2, "0")}`
   }
 
   return (
@@ -266,28 +335,32 @@ export default function SpeechSynthesis() {
           </div>
           <div className="mt-4 flex items-center justify-between">
             <div className="flex items-center space-x-2">
-              <div className="relative">
-                <select
-                  className="flex appearance-none items-center rounded-md border border-gray-200 dark:border-gray-700 px-2 py-1 pr-6 text-xs bg-white dark:bg-gray-800"
-                  value={langCode}
-                  onChange={(e) => setLangCode(e.target.value)}
-                >
-                  {LANGUAGES.map((l) => (
-                    <option key={l.code} value={l.code}>
-                      {l.label}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="absolute right-1.5 top-1.5 h-3 w-3 pointer-events-none" />
-              </div>
-              {model.toLowerCase().includes("kokoro") && (
+              {(isKokoro || isQwen) && (
+                <div className="relative">
+                  <select
+                    aria-label="Language"
+                    className="flex appearance-none items-center rounded-md border border-gray-200 dark:border-gray-700 px-2 py-1 pr-6 text-xs bg-white dark:bg-gray-800"
+                    value={langCode}
+                    onChange={(e) => handleLanguageChange(e.target.value)}
+                  >
+                    {languages.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="absolute right-1.5 top-1.5 h-3 w-3 pointer-events-none" />
+                </div>
+              )}
+              {(isKokoro || isQwen) && (
                 <div className="relative">
                   <select
                     className="flex appearance-none items-center rounded-md border border-gray-200 dark:border-gray-700 px-2 py-1 pr-6 text-xs bg-white dark:bg-gray-800"
+                    aria-label="Voice"
                     value={selectedVoice}
                     onChange={(e) => setSelectedVoice(e.target.value)}
                   >
-                    {({ a: AM_VOICES, b: GB_VOICES, z: ZH_VOICES }[langCode] || AM_VOICES).map((v) => (
+                    {voices.map((v) => (
                       <option key={v.code} value={v.code}>
                         {v.label}
                       </option>
@@ -299,6 +372,8 @@ export default function SpeechSynthesis() {
               <button
                 className="rounded-md border border-gray-200 dark:border-gray-700 p-1 hover:bg-gray-50 dark:hover:bg-gray-800"
                 onClick={handleDownload}
+                  disabled={!hasAudio}
+                  aria-label="Download WAV"
               >
                 <Download className="h-4 w-4 text-gray-500 dark:text-gray-400" />
               </button>
@@ -307,7 +382,7 @@ export default function SpeechSynthesis() {
               <button
                 className={`rounded-md bg-sky-500 dark:bg-sky-600 px-3 py-1 text-sm text-white flex items-center hover:bg-sky-600 dark:hover:bg-sky-700 ${isGenerating ? "animate-pulse" : ""}`}
                 onClick={handleGenerate}
-                disabled={isGenerating}
+                disabled={isGenerating || !text.trim()}
               >
                 {isGenerating ? (
                   <>
@@ -323,6 +398,11 @@ export default function SpeechSynthesis() {
               </button>
             </div>
           </div>
+          {generationError && (
+            <p role="alert" className="mt-3 break-words text-sm text-red-600 dark:text-red-400">
+              {generationError}
+            </p>
+          )}
         </div>
 
         {/* Settings Panel */}
@@ -358,6 +438,7 @@ export default function SpeechSynthesis() {
                       <option value="Marvis-AI/marvis-tts-250m-v0.1">Marvis-TTS-250m-v0.1</option>
                       <option value="mlx-community/Kokoro-82M-bf16">Kokoro</option>
                       <option value="mlx-community/Spark-TTS-0.5B-bf16">SparkTTS</option>
+                      <option value={QWEN_CUSTOM_VOICE}>Qwen3-TTS 0.6B (8-bit)</option>
                     </select>
                     <ChevronDown className="absolute right-2 top-2 h-4 w-4 pointer-events-none" />
                   </div>
@@ -394,6 +475,12 @@ export default function SpeechSynthesis() {
 
 
 
+              {isQwen ? (
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  Qwen3-TTS uses a preset speaker. Speed, pitch and volume controls are not available for this model.
+                </p>
+              ) : (
+              <>
               <div className="mb-6">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-sm">Speed</span>
@@ -516,6 +603,8 @@ export default function SpeechSynthesis() {
                   <span className="text-xs text-gray-500 ml-2">2</span>
                 </div>
               </div>
+              </>
+              )}
             </>
           ) : (
             <div className="py-4 text-center text-sm text-gray-500 dark:text-gray-400">
@@ -531,6 +620,8 @@ export default function SpeechSynthesis() {
           <button
             className="flex h-14 w-14 items-center justify-center rounded-full bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 ml-4"
             onClick={handlePlayPause}
+            disabled={isGenerating}
+            aria-label={isPlaying ? "Pause audio" : "Play audio"}
           >
             {isPlaying ? <Pause className="h-6 w-6" /> : <Play className="h-6 w-6" />}
           </button>
@@ -561,6 +652,8 @@ export default function SpeechSynthesis() {
                 <button
                   className="rounded-md border border-gray-200 dark:border-gray-700 p-1 hover:bg-gray-50 dark:hover:bg-gray-800"
                   onClick={handleDownload}
+                  disabled={!hasAudio}
+                  aria-label="Download WAV"
                 >
                   <Download className="h-4 w-4 text-gray-500 dark:text-gray-400" />
                 </button>
