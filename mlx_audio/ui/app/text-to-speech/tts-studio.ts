@@ -14,6 +14,21 @@ export type SpeechRequestPayload = {
   response_format: "wav"
 }
 
+export type GenerationChunk = {
+  request: SpeechRequestPayload
+  sceneTexts: string[]
+  startFrame: number
+  endFrame: number
+}
+
+export type GenerationPlan = {
+  mode: "full" | "chunk"
+  maxLines: number
+  complete: boolean
+  totalChunks: number
+  chunks: GenerationChunk[]
+}
+
 export type HistoryEntry = {
   id: string
   createdAt: number
@@ -22,6 +37,7 @@ export type HistoryEntry = {
   audio: Blob
   favorite: boolean
   scenes?: Scene[]
+  generation?: GenerationPlan
   alignmentLanguage?: string
   reference?: { audio: Blob; text: string; name: string }
 }
@@ -101,6 +117,21 @@ export function splitScript(script: string): string[] {
   return script.trim().split(/(?<=[.!?。！？])\s+/u).map((line) => line.trim()).filter(Boolean)
 }
 
+// Preserve the editing scenes, but do not feed layout newlines to Qwen.
+export function planScript(script: string, mode: "full" | "chunk", maxLines: number): string[][] {
+  const scenes = splitScript(script)
+  if (!scenes.length) throw new Error("대본을 입력하세요.")
+  if (mode === "full") return [scenes]
+  if (!Number.isInteger(maxLines) || maxLines < 1 || maxLines > 4) throw new Error("분할 줄 수는 1~4여야 합니다.")
+  const groups: string[][] = []
+  for (let i = 0; i < scenes.length; i += maxLines) groups.push(scenes.slice(i, i + maxLines))
+  return groups
+}
+
+export function speechText(scenes: string[]): string {
+  return scenes.join(" ").replace(/\s+/gu, " ").trim()
+}
+
 // Match the aligner's kept characters without inventing timestamps or guessing
 // missing words. The aligner itself cannot verify that TTS spoke every word.
 function normalized(text: string): string {
@@ -113,7 +144,7 @@ export function alignScenes(scenes: string[], words: AlignedWord[], duration: nu
   }
   let cursor = 0
   let previousEnd = 0
-  const result = scenes.map((text) => {
+  const result = scenes.map((text, index) => {
     const expected = normalized(text)
     if (!expected) throw new Error("문자나 숫자가 없는 장면은 정렬할 수 없습니다.")
     let actual = ""
@@ -135,7 +166,9 @@ export function alignScenes(scenes: string[], words: AlignedWord[], duration: nu
     if (actual !== expected || !first || !last) throw new Error("장면의 전체 대본을 정렬하지 못했습니다.")
     const start = Math.min(duration, first.start_time)
     const end = Math.min(duration, last.end_time)
-    if (end <= start) throw new Error("길이가 0인 장면이 발견되었습니다.")
+    if (end <= start) {
+      throw new Error("장면 " + (index + 1) + "의 길이가 0초입니다 (시작 " + start.toFixed(3) + "초, 종료 " + end.toFixed(3) + "초, 전체 " + duration.toFixed(3) + "초). 발화 누락 또는 정렬 오류일 수 있습니다. 원본 음성을 확인하거나 더 짧게 생성하세요. 대본: " + text.slice(0, 80))
+    }
     return { text, start, end, cutStart: start, cutEnd: end }
   })
   if (cursor !== words.length) throw new Error("정렬 결과에 매칭되지 않은 단어가 있습니다.")
@@ -154,7 +187,7 @@ export async function requestAlignment(apiBase: string, audio: Blob, script: str
   const body = new FormData()
   body.append("file", audio, "narration.wav")
   body.append("model", "mlx-community/Qwen3-ForcedAligner-0.6B-8bit")
-  body.append("text", script)
+  body.append("text", script.replace(/\s+/gu, " ").trim())
   body.append("language", language)
   body.append("response_format", "ndjson")
   const response = await fetch(apiBase + "/v1/audio/transcriptions", { method: "POST", body })
@@ -225,6 +258,30 @@ export function sliceWav(wav: WavInfo, start: number, end: number): Blob {
   view.setUint32(dataHeader + 4, size, true)
   const offset = wav.dataOffset + begin * wav.blockAlign
   return new Blob([header, wav.bytes.slice(offset, offset + size), new Uint8Array(size % 2)], { type: "audio/wav" })
+}
+
+// Join PCM data using its exact sample-frame counts, not estimated durations.
+// Reject incompatible formats rather than silently resampling or corrupting audio.
+export function joinGeneratedWavs(parts: { wav: WavInfo; request: SpeechRequestPayload; sceneTexts: string[] }[]): { audio: Blob; chunks: GenerationChunk[] } {
+  if (!parts.length) throw new Error("병합할 음성이 없습니다.")
+  const first = parts[0].wav
+  if (parts.some(({ wav }) => wav.sampleRate !== first.sampleRate || wav.blockAlign !== first.blockAlign ||
+      wav.fmt.length !== first.fmt.length || wav.fmt.some((byte, i) => byte !== first.fmt[i]))) {
+    throw new Error("분할 생성 WAV의 오디오 형식이 서로 달라 병합할 수 없습니다.")
+  }
+  const size = parts.reduce((sum, part) => sum + part.wav.dataLength, 0)
+  if (size > 0xffffffff - 1024) throw new Error("병합된 WAV가 너무 큽니다.")
+  const bytes = new ArrayBuffer(size)
+  const output = new Uint8Array(bytes)
+  let offset = 0
+  const chunks = parts.map(({ wav, request, sceneTexts }) => {
+    const startFrame = offset / first.blockAlign
+    output.set(new Uint8Array(wav.bytes, wav.dataOffset, wav.dataLength), offset)
+    offset += wav.dataLength
+    return { request, sceneTexts, startFrame, endFrame: offset / first.blockAlign }
+  })
+  const duration = size / first.blockAlign / first.sampleRate
+  return { audio: sliceWav({ ...first, bytes, dataOffset: 0, dataLength: size, duration }, 0, duration), chunks }
 }
 
 // Keep speech timestamps intact; shorten only verified quiet regions outside
@@ -395,7 +452,7 @@ export async function exportNarration(entry: HistoryEntry, trim = true): Promise
   const files = [
     { name: "narration.wav", blob: compact.audio },
     { name: "narration.srt", blob: new Blob([makeSrt(compact.scenes)], { type: "text/plain;charset=utf-8" }) },
-    { name: "narration.json", blob: new Blob([JSON.stringify({ request: entry.request, language: entry.alignmentLanguage, sampleRate: wav.sampleRate, duration: compact.duration, originalDuration: wav.duration, trimSilence: trim, scenes: compact.scenes, originalScenes: cuts }, null, 2)], { type: "application/json" }) },
+    { name: "narration.json", blob: new Blob([JSON.stringify({ request: entry.request, generation: entry.generation, language: entry.alignmentLanguage, sampleRate: wav.sampleRate, duration: compact.duration, originalDuration: wav.duration, trimSilence: trim, scenes: compact.scenes, originalScenes: cuts }, null, 2)], { type: "application/json" }) },
     { name: "original.wav", blob: entry.audio },
     { name: "original.srt", blob: new Blob([makeSrt(entry.scenes)], { type: "text/plain;charset=utf-8" }) },
     ...cuts.map((scene, index) => ({
