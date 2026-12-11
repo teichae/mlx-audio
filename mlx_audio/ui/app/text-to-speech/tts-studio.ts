@@ -1,0 +1,238 @@
+export type SpeechRequestPayload = {
+  model: string
+  input: string
+  voice?: string
+  speed?: number
+  lang_code?: string
+  instruct?: string
+  seed?: number
+  temperature?: number
+  top_p?: number
+  top_k?: number
+  repetition_penalty?: number
+  ref_text?: string
+  response_format: "wav"
+}
+
+export type HistoryEntry = {
+  id: string
+  createdAt: number
+  elapsedMs: number
+  request: SpeechRequestPayload
+  audio: Blob
+  favorite: boolean
+  reference?: { audio: Blob; text: string; name: string }
+}
+
+const DB_NAME = "mlx-audio-tts-history"
+const STORE = "generations"
+
+function openHistory(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, 1)
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(STORE)) {
+        request.result.createObjectStore(STORE, { keyPath: "id" })
+      }
+    }
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+    request.onblocked = () => reject(new Error("다른 탭에서 생성 이력 DB를 사용 중입니다."))
+  })
+}
+
+async function transaction<T>(
+  mode: IDBTransactionMode,
+  operation: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+  const db = await openHistory()
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      const tx = db.transaction(STORE, mode)
+      const request = operation(tx.objectStore(STORE))
+      tx.oncomplete = () => resolve(request.result)
+      tx.onerror = () => reject(tx.error ?? request.error)
+      tx.onabort = () => reject(tx.error ?? new Error("생성 이력 저장이 중단되었습니다."))
+    })
+  } finally {
+    db.close()
+  }
+}
+
+export async function listHistory(): Promise<HistoryEntry[]> {
+  const entries = await transaction<HistoryEntry[]>("readonly", (store) => store.getAll())
+  return entries.sort((a, b) => b.createdAt - a.createdAt)
+}
+
+export async function saveHistory(entry: HistoryEntry): Promise<void> {
+  await transaction("readwrite", (store) => store.put(entry))
+}
+
+export async function deleteHistory(id: string): Promise<void> {
+  await transaction("readwrite", (store) => store.delete(id))
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement("a")
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  // Allow the browser to start reading the URL before revoking it.
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+export type AlignedWord = { text: string; start_time: number; end_time: number }
+export type Scene = {
+  text: string
+  start: number
+  end: number
+  cutStart: number
+  cutEnd: number
+}
+
+export function splitScript(script: string): string[] {
+  const lines = script.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  if (lines.length > 1) return lines
+  return script.trim().split(/(?<=[.!?。！？])\s+/u).map((line) => line.trim()).filter(Boolean)
+}
+
+// Match the aligner's kept characters without inventing timestamps or guessing
+// missing words. The aligner itself cannot verify that TTS spoke every word.
+function normalized(text: string): string {
+  return text.replace(/[^\p{L}\p{N}']/gu, "")
+}
+
+export function alignScenes(scenes: string[], words: AlignedWord[], duration: number): Scene[] {
+  if (!scenes.length || !words.length || !Number.isFinite(duration) || duration <= 0) {
+    throw new Error("정렬 결과 또는 음성 길이가 올바르지 않습니다.")
+  }
+  let cursor = 0
+  let previousEnd = 0
+  const result = scenes.map((text) => {
+    const expected = normalized(text)
+    if (!expected) throw new Error("문자나 숫자가 없는 장면은 정렬할 수 없습니다.")
+    let actual = ""
+    const first = words[cursor]
+    let last: AlignedWord | undefined
+    while (actual.length < expected.length && cursor < words.length) {
+      const word = words[cursor++]
+      const token = normalized(word.text)
+      if (!token || !Number.isFinite(word.start_time) || !Number.isFinite(word.end_time) ||
+          word.start_time < previousEnd - 0.001 || word.end_time < word.start_time ||
+          word.start_time < 0 || word.end_time > duration + 0.1) {
+        throw new Error("정렬된 단어의 시간 정보가 올바르지 않습니다.")
+      }
+      actual += token
+      if (!expected.startsWith(actual)) throw new Error("대본과 정렬 결과가 일치하지 않습니다.")
+      previousEnd = word.end_time
+      last = word
+    }
+    if (actual !== expected || !first || !last) throw new Error("장면의 전체 대본을 정렬하지 못했습니다.")
+    const start = Math.min(duration, first.start_time)
+    const end = Math.min(duration, last.end_time)
+    if (end <= start) throw new Error("길이가 0인 장면이 발견되었습니다.")
+    return { text, start, end, cutStart: start, cutEnd: end }
+  })
+  if (cursor !== words.length) throw new Error("정렬 결과에 매칭되지 않은 단어가 있습니다.")
+  // Cut in the middle of inter-scene silence. Preserve all original audio.
+  result[0].cutStart = 0
+  for (let i = 1; i < result.length; i++) {
+    const boundary = (result[i - 1].end + result[i].start) / 2
+    result[i - 1].cutEnd = boundary
+    result[i].cutStart = boundary
+  }
+  result[result.length - 1].cutEnd = duration
+  return result
+}
+
+export async function requestAlignment(apiBase: string, audio: Blob, script: string, language: string): Promise<AlignedWord[]> {
+  const body = new FormData()
+  body.append("file", audio, "narration.wav")
+  body.append("model", "mlx-community/Qwen3-ForcedAligner-0.6B-8bit")
+  body.append("text", script)
+  body.append("language", language)
+  body.append("response_format", "ndjson")
+  const response = await fetch(apiBase + "/v1/audio/transcriptions", { method: "POST", body })
+  if (!response.ok) throw new Error("정렬 API 오류 (HTTP " + response.status + "): " + (await response.text()).slice(0, 500))
+  // The native NDJSON route preserves ForcedAlignResult.items, unlike the
+  // OpenAI-compatible verbose_json projection in this server version.
+  const lines = (await response.text()).split(/\r?\n/).filter((line) => line.trim())
+  for (const line of lines) {
+    const value = JSON.parse(line) as { items?: AlignedWord[]; error?: { message?: string } }
+    if (value.error) throw new Error(value.error.message || "음성 정렬에 실패했습니다.")
+    if (Array.isArray(value.items) && value.items.length) {
+      if (!value.items.every((item) => typeof item.text === "string" && typeof item.start_time === "number" && typeof item.end_time === "number")) {
+        throw new Error("정렬 API 응답 형식이 올바르지 않습니다.")
+      }
+      return value.items
+    }
+  }
+  throw new Error("정렬 API에서 단어 타임스탬프를 반환하지 않았습니다.")
+}
+
+export type WavInfo = { bytes: ArrayBuffer; fmt: Uint8Array; dataOffset: number; dataLength: number; sampleRate: number; blockAlign: number; duration: number }
+
+// Slice uncompressed PCM WAV at sample boundaries, without decoding/resampling.
+export async function readWav(blob: Blob): Promise<WavInfo> {
+  const bytes = await blob.arrayBuffer()
+  const view = new DataView(bytes)
+  const tag = (offset: number) => String.fromCharCode(...new Uint8Array(bytes, offset, 4))
+  if (bytes.byteLength < 12 || tag(0) !== "RIFF" || tag(8) !== "WAVE") throw new Error("PCM WAV 파일만 자동 분할할 수 있습니다.")
+  let fmt: Uint8Array | undefined
+  let dataOffset = 0
+  let dataLength = 0
+  for (let offset = 12; offset + 8 <= bytes.byteLength;) {
+    const size = view.getUint32(offset + 4, true)
+    const start = offset + 8
+    if (start + size > bytes.byteLength) throw new Error("손상된 WAV 파일입니다.")
+    if (tag(offset) === "fmt ") fmt = new Uint8Array(bytes.slice(start, start + size))
+    if (tag(offset) === "data") { dataOffset = start; dataLength = size }
+    offset = start + size + (size % 2)
+  }
+  if (!fmt || fmt.length < 16 || !dataLength) throw new Error("WAV 헤더 또는 오디오 데이터가 없습니다.")
+  const format = new DataView(fmt.buffer, fmt.byteOffset, fmt.byteLength)
+  const sampleRate = format.getUint32(4, true)
+  const blockAlign = format.getUint16(12, true)
+  if (format.getUint16(0, true) !== 1 || !sampleRate || !blockAlign || dataLength % blockAlign) {
+    throw new Error("압축되지 않은 PCM WAV만 지원합니다.")
+  }
+  return { bytes, fmt, dataOffset, dataLength, sampleRate, blockAlign, duration: dataLength / blockAlign / sampleRate }
+}
+
+export function sliceWav(wav: WavInfo, start: number, end: number): Blob {
+  const frames = wav.dataLength / wav.blockAlign
+  const begin = Math.min(frames, Math.max(0, Math.round(start * wav.sampleRate)))
+  const finish = Math.min(frames, Math.max(begin, Math.round(end * wav.sampleRate)))
+  const size = (finish - begin) * wav.blockAlign
+  if (!size) throw new Error("빈 음성 구간입니다.")
+  const fmtSize = wav.fmt.length
+  const dataHeader = 20 + fmtSize + (fmtSize % 2)
+  const header = new ArrayBuffer(dataHeader + 8)
+  const view = new DataView(header)
+  const writeTag = (offset: number, value: string) => new Uint8Array(header, offset, 4).set(Array.from(value, (c) => c.charCodeAt(0)))
+  writeTag(0, "RIFF")
+  view.setUint32(4, header.byteLength + size + (size % 2) - 8, true)
+  writeTag(8, "WAVE")
+  writeTag(12, "fmt ")
+  view.setUint32(16, fmtSize, true)
+  new Uint8Array(header, 20, fmtSize).set(wav.fmt)
+  writeTag(dataHeader, "data")
+  view.setUint32(dataHeader + 4, size, true)
+  const offset = wav.dataOffset + begin * wav.blockAlign
+  return new Blob([header, wav.bytes.slice(offset, offset + size), new Uint8Array(size % 2)], { type: "audio/wav" })
+}
+
+function srtTime(seconds: number): string {
+  const ms = Math.round(seconds * 1000)
+  const hours = Math.floor(ms / 3600000)
+  const minutes = Math.floor(ms / 60000) % 60
+  const secs = Math.floor(ms / 1000) % 60
+  return [hours, minutes, secs].map((n) => String(n).padStart(2, "0")).join(":") + "," + String(ms % 1000).padStart(3, "0")
+}
+
+export function makeSrt(scenes: Scene[]): string {
+  return scenes.map((scene, i) => (i + 1) + "\n" + srtTime(scene.start) + " --> " + srtTime(scene.end) + "\n" + scene.text + "\n").join("\n")
+}
