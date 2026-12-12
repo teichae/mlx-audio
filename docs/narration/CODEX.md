@@ -168,6 +168,7 @@ Job 상태 completed, result_available=true, 결과 JSON complete=true 및 align
 - scenes[].id가 요청과 일치하며 start/end/cutStart/cutEnd가 유효한 초 단위 시간이다. 편집본 WAV 길이 안에 있어야 한다.
 - 각 scene의 segmentFile이 실제 존재하고 narration.wav, narration.srt, narration.json도 존재한다.
 - 장면별 effectiveInstruct 및 generation.attempts에 기록된 실제 요청이 의도한 연출과 일치한다. 재시도 결과는 청취 시 우선 확인한다.
+- generation.chunks[].sceneIds 및 generation.attempts[].sceneIds로 실제 분할·재시도 대상 장면을 추적한다. 실패한 장면을 정상 생성 목록에 추가하지 않는다.
 - 실제 음성에서 발화 누락, 오발음, 비정상 반복, 불필요한 긴 무음, 분할 간 과도한 음색 변화가 없는지 검수한다. Codex가 직접 청취할 수 없으면 사람의 검수가 필요하다고 명시한다.
 
 결과 파일이 없거나 시간축이 불일치하는 경우 임의의 길이를 계산하여 자막을 만들지 않는다. Forced Alignment는 입력 대본에 맞춘 정렬이지 독립 ASR 검증이 아니다.
