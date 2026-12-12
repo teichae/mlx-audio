@@ -1,6 +1,6 @@
 # 음성 프로필 카탈로그
 
-[기획서](PLAN.md) · [활용 및 운영 가이드](USAGE.md)
+[기획서](PLAN.md) · [활용 및 운영 가이드](USAGE.md) · [Codex 실행 지침](CODEX.md)
 
 기본 제공 18개 프로필의 선택 기준과 실제 Instruct를 정리한다. 이 문서의 Instruct는 [narration_api.py](../../mlx_audio/narration_api.py)의 BUILTIN_PROFILES 정의를 그대로 옮겼다. 한국어 스타일 설명은 의도한 표현이며 실제 합성 음성을 청취한 평가가 아니다. gaming-sohee 외 신규 프로필은 실제 청취 및 생성 안정성 테스트가 필요하다.
 
