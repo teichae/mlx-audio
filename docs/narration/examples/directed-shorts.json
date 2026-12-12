@@ -1,0 +1,37 @@
+{
+  "project_name": "indie-game-shorts",
+  "voice_profile": "sohee-bright",
+  "scenes": [
+    {
+      "id": "intro",
+      "text": "여러분, 이런 게임을 보신 적 있나요?",
+      "instruct": "Curious and energetic, with a rising intonation."
+    },
+    {
+      "id": "gameplay",
+      "text": "독특한 전투 시스템이 특징입니다.",
+      "instruct": "Natural, friendly and informative."
+    },
+    {
+      "id": "feature",
+      "text": "다양한 무기와 스킬을 조합할 수 있습니다.",
+      "instruct": "Natural, friendly and informative."
+    },
+    {
+      "id": "discount",
+      "text": "현재 팔십 퍼센트 할인 중입니다.",
+      "instruct": "Emphasize the discount percentage with excitement."
+    },
+    {
+      "id": "outro",
+      "text": "이번 기회를 놓치지 마세요!",
+      "instruct": "Bright, confident and enthusiastic."
+    }
+  ],
+  "max_retries": 0,
+  "auto_align": true,
+  "trim_silence": true,
+  "export_srt": true,
+  "export_segments": true,
+  "verbose": true
+}
