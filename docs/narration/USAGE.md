@@ -327,36 +327,16 @@ Final Cut Pro에서는 narration.wav와 narration.srt를 함께 사용하거나 
 
 현재는 원본 24kHz를 유지한다. 향후 영상 프로젝트에서 48kHz가 필요하면 별도의 리샘플링 단계를 설계한다. FCPXML 생성, 프레임레이트에 따른 영상 컷 양자화, 영상 소스 매핑은 아직 구현하지 않았다. 자동 정렬은 발화 내용을 독립적으로 인식하는 ASR 검증이 아니므로 게시 전 반드시 듣고 확인한다.
 
-## 6. Codex 프로젝트 AGENTS.md 예시
+## 6. Codex 제작 지침
 
-아래 규칙을 영상 제작용 저장소의 AGENTS.md에 복사해 사용한다. 실제 대본/영상 프로젝트 경로는 각 프로젝트에서 정한다.
+실제 영상 제작에 사용할 Codex의 작업 기획서와 AGENTS.md 최소 지침은 [CODEX.md](CODEX.md)에 정리했다. 신규 제작의 기본 방식은 고정 톤 script가 아니라 장면별 연출 scenes JSON이다.
 
-```markdown
-## Local narration workflow
+- 영상 단위로 기본 화자 프로필을 유지하고 장면별 Instruct를 작성한다.
+- 전체 요청 JSON을 --request-file로 전달한다. 이 모드에서 생성 옵션 CLI 플래그를 중복 지정하지 않는다.
+- Job ID, 완료 상태, 정렬 상태, 장면 ID와 결과 파일을 확인하고 청취 검수한다.
+- 실제 음성 시간축에 맞춰 영상 소스를 배치하며 부분 결과 및 임의 타임스탬프를 사용하지 않는다.
 
-- MLX-Audio API: http://127.0.0.1:8000
-- CLI: ~/mlx-audio/scripts/narration_client.py
-- Prefer gaming-shorts for indie shorts, gaming-sale for Steam sale videos,
-  gaming-longform for detailed introductions, and camera-news for camera news.
-- Write a UTF-8 script.txt with one spoken scene per line. Verify factual
-  claims, prices, sale deadlines, names and media rights separately.
-- Use an existing profile. Do not modify its sampling or default Instruct without
-  explicit approval. Preserve the chosen profile within a video. For scene-level
-  direction, use scenes with unique IDs and short delivery instructions;
-  submit JSON via --request-file. Prefer sohee-bright or sohee-natural for
-  directed gaming videos. Check generatedSceneIds and scenes[].id in the result.
-- Run the CLI with --script-file, --profile, --project-name, --max-retries 2,
-  and a new job-specific --output path.
-- Capture job_id and CLI exit status. If polling is interrupted, use --job-id
-  to recover the existing job instead of creating a duplicate.
-- Only proceed when status is completed and narration.json complete=true.
-  For videos also verify alignmentComplete=true and required WAV/SRT/segments.
-- Use the final scenes timeline and validate scene count/order against the
-  script. Never invent timing or treat partial audio as a complete narration.
-- Listen to generated audio before publishing. Report errors with job_id,
-  request IDs and relevant logs; preserve outputs and do not overwrite.
-- Do not expose the local API or send unpublished scripts/logs externally.
-```
+해당 영상 프로젝트의 AGENTS.md에 CODEX.md 참조 규칙을 추가한다. MLX-Audio 저장소의 기존 사용법이나 다른 프로젝트의 운영 규칙을 덮어쓰지 않는다.
 
 ## 7. 운영 및 장애 진단
 
