@@ -4,7 +4,7 @@
 
 - [내레이션 시스템 기획서 및 로드맵](../../docs/narration/PLAN.md)
 - [REST API, CLI, Codex 활용 및 운영 가이드](../../docs/narration/USAGE.md)
-- [음성 프로필 상세 카탈로그 (12개)](../../docs/narration/VOICE-PROFILES.md)
+- [음성 프로필 상세 카탈로그 (18개)](../../docs/narration/VOICE-PROFILES.md)
 
 이 문서는 기존 웹 UI와 서버 API의 빠른 사용 안내입니다. 상세 API 계약,
 운영 정책, 결과물 해석 및 실제 Instruct는 위 문서를 참조하세요.
@@ -162,7 +162,7 @@ MCP 및 FCPXML 자동 생성은 아직 구현하지 않았습니다.
 
 Instruct: Speak with bright, lively energy, expressive intonation and a brisk but clearly articulated pace. Sound excited without shouting.
 
-### 기본 음성 프로필 목록 (12개)
+### 기본 음성 프로필 목록 (18개)
 
 모든 기본 프로필은 위 모델, 언어, 시드, 샘플링 및 분할 설정을 공유합니다.
 화자와 Instruct만 달라집니다. 기존 `gaming-sohee`는 변경하지 않았습니다.
@@ -171,6 +171,12 @@ Instruct: Speak with bright, lively energy, expressive intonation and a brisk bu
 | 프로필 | 화자 | 용도 |
 |---|---|---|
 | gaming-sohee | sohee | 기존 검증된 활기찬 게임 소개 |
+| sohee-bright | sohee | 밝고 명료한 화자 기반 프로필 |
+| sohee-natural | sohee | 자연스러운 대화체 기반 프로필 |
+| sohee-professional | sohee | 차분하고 전문적인 화자 기반 프로필 |
+| sohee-soft | sohee | 부드럽고 편안한 화자 기반 프로필 |
+| ryan-natural | ryan | 친근한 남성 화자 기반 프로필 (한국어 실험적) |
+| aiden-professional | aiden | 전문적인 남성 화자 기반 프로필 (한국어 실험적) |
 | gaming-shorts | sohee | 짧고 빠른 숏폼, 초반 훅과 핵심 강조 |
 | gaming-longform | sohee | 자연스럽고 친근한 장시간 게임 소개 |
 | gaming-sale | sohee | 할인율, 가격, 날짜, 게임명 명료하게 전달 |
@@ -200,6 +206,24 @@ python3 scripts/narration_client.py \
 ```
 
 같은 대본을 여러 프로필에서 테스트할 때는 서로 다른 ZIP 경로를 사용하세요.
+
+### 장면별 음성 연출
+
+서버 통합 API는 기존 `script` 대신 `scenes` 배열을 받을 수 있습니다.
+각 장면은 `text`, 선택적 `id`, `instruct`, `instruct_mode`를 지원합니다.
+기본 append 모드는 프로필 Instruct에 장면 지시를 추가하며 replace는
+장면 지시만 사용합니다. 화자와 최초 시드·샘플링 설정은 유지됩니다.
+인접 장면의 최종 지시가 같을 때만 chunk_lines 한도까지 묶습니다.
+1.7B CustomVoice의 기능이며, 0.6B에 Instruct를 전달하면 거절합니다.
+
+```bash
+python3 scripts/narration_client.py \
+  --request-file docs/narration/examples/directed-shorts.json \
+  --output ./output/directed-shorts.zip
+```
+
+장면 ID와 실제 지시는 결과 JSON에 기록됩니다. 웹 UI는 아직 이 구조의
+편집 기능을 지원하지 않습니다. 세부 계약은 [활용 가이드](../../docs/narration/USAGE.md)를 확인하세요.
 
 ### 작업 실행
 
