@@ -20,21 +20,59 @@ def request(url, body=None, timeout=30):
         return json.load(response)
 
 
+def job_payload(args):
+    """Build a legacy/scene request, or forward a complete JSON request as-is."""
+    if args.request_file is not None:
+        if any(value is not None for value in (
+            args.profile, args.project_name, args.chunk_lines, args.max_tokens,
+            args.max_retries, args.alignment_language, args.no_align, args.no_trim,
+            args.verbose,
+        )):
+            raise ValueError("--request-file contains all job options; do not combine it with generation flags")
+        body = json.loads(args.request_file.read_text(encoding="utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError("--request-file requires a JSON object")
+        return body
+    body = {
+        "project_name": args.project_name or "narration",
+        "voice_profile": args.profile or "gaming-sohee",
+        "chunk_lines": args.chunk_lines,
+        "max_tokens": args.max_tokens,
+        "max_retries": args.max_retries if args.max_retries is not None else 2,
+        "auto_align": not args.no_align,
+        "alignment_language": args.alignment_language or "korean",
+        "trim_silence": not args.no_trim,
+        "export_srt": not args.no_align,
+        "export_segments": not args.no_align,
+        "verbose": bool(args.verbose),
+    }
+    if args.script_file is not None:
+        body["script"] = args.script_file.read_text(encoding="utf-8")
+    else:
+        scenes = json.loads(args.scenes_file.read_text(encoding="utf-8"))
+        if not isinstance(scenes, list):
+            raise ValueError("--scenes-file requires a JSON array; use --request-file for a full JSON request")
+        body["scenes"] = scenes
+    return body
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--script-file", type=Path)
+    group.add_argument("--script-file", type=Path, help="UTF-8 one-scene-per-line script")
+    group.add_argument("--scenes-file", type=Path, help="JSON array of scene objects")
+    group.add_argument("--request-file", type=Path, help="Complete narration JSON request (no generation flag overrides)")
     group.add_argument("--job-id", help="Resume polling/downloading an existing job")
-    parser.add_argument("--profile", default="gaming-sohee")
-    parser.add_argument("--project-name", default="narration")
+    parser.add_argument("--profile", help="Voice profile (default: gaming-sohee)")
+    parser.add_argument("--project-name", help="Project name (default: narration)")
     parser.add_argument("--chunk-lines", type=int, help="Override profile chunk size")
     parser.add_argument("--max-tokens", type=int, help="Override profile token limit")
-    parser.add_argument("--max-retries", type=int, default=2)
-    parser.add_argument("--alignment-language", default="korean")
-    parser.add_argument("--no-align", action="store_true")
-    parser.add_argument("--no-trim", action="store_true")
-    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--max-retries", type=int, help="Retry count (default: 2)")
+    parser.add_argument("--alignment-language", help="Alignment language (default: korean)")
+    parser.add_argument("--no-align", action="store_true", default=None)
+    parser.add_argument("--no-trim", action="store_true", default=None)
+    parser.add_argument("--verbose", action="store_true", default=None)
     parser.add_argument("--output", type=Path, required=True, help="Destination ZIP")
     parser.add_argument("--wait-seconds", type=int, default=3600)
     args = parser.parse_args()
@@ -42,21 +80,8 @@ def main():
     if args.output.exists():
         parser.error("Output file already exists; choose a new path")
     try:
-        if args.script_file:
-            job = request(base + "/v1/audio/narrations", {
-                "project_name": args.project_name,
-                "voice_profile": args.profile,
-                "script": args.script_file.read_text(encoding="utf-8"),
-                "chunk_lines": args.chunk_lines,
-                "max_tokens": args.max_tokens,
-                "max_retries": args.max_retries,
-                "auto_align": not args.no_align,
-                "alignment_language": args.alignment_language,
-                "trim_silence": not args.no_trim,
-                "export_srt": not args.no_align,
-                "export_segments": not args.no_align,
-                "verbose": args.verbose,
-            })
+        if args.job_id is None:
+            job = request(base + "/v1/audio/narrations", job_payload(args))
             job_id = job["job_id"]
         else:
             job_id = args.job_id
