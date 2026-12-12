@@ -85,9 +85,13 @@ flowchart TD
 | ID | 요구사항 | 현재 상태 |
 |---|---|---|
 | FR-01 | 프로필 조회 및 새 CustomVoice 프로필 등록 | 구현 |
-| FR-02 | 기본 12개 프로필 제공, 기존 gaming-sohee 보존 | 구현 |
+| FR-02 | 기본 18개 프로필(기존 12개 + 화자 중심 6개), 기존 gaming-sohee 보존 | 구현 |
 | FR-03 | 작업 등록 HTTP 202, Job ID와 상태 URL 반환 | 구현 |
 | FR-04 | 빈 줄 제거, 1~4줄 단위 분할 | 구현 |
+| FR-16 | script 또는 scenes 입력, 장면 ID 및 장면별 Instruct | 구현 |
+| FR-17 | 동일 최종 지시를 가진 인접 장면만 그룹화, 결과 ID/지시 보존 | 구현 |
+| FR-18 | JSON 대본 CLI 및 기본 화자 프로필 6종 | 구현 |
+| FR-19 | 개별 장면 재생성 및 기존 타임라인 재구성 | 미구현 |
 | FR-05 | EOS 검증, 토큰 상한, 정상 WAV 검증 | 구현 |
 | FR-06 | 실패한 분할만 시드 변경 재시도, 한 줄 fallback | 구현 |
 | FR-07 | 분할별 정렬, 정확한 PCM 프레임 오프셋 기록 | 구현 |
@@ -105,6 +109,9 @@ flowchart TD
 ## 6. 데이터 및 실행 정책
 
 - 최초 생성은 프로필의 시드와 샘플링 설정을 사용한다. 재시도에서 사용한 실제 요청도 기록한다.
+- Voice Profile은 화자와 기본 스타일, Voice Direction은 장면별 연출을 담당한다. 기존 콘텐츠별 프로필은 호환성을 위해 유지한다.
+- scenes 입력은 장면 ID를 관리하며 지시가 다르면 분할을 분리한다. append 또는 replace로 기본 Instruct를 조합한다. 기존 script 입력도 유지한다.
+- 개별 장면 재생성 및 기존 Job의 교체/재병합, 웹 UI 장면 편집은 후속 개발이다. 현재는 새 Job 단위 생성만 지원한다.
 - 기본 프로필 모델은 Qwen3-TTS 12Hz 1.7B CustomVoice 8bit, 언어는 한국어다. 원본 샘플레이트를 유지하며 현재 Qwen은 24kHz다.
 - 분할당 최대 3,750토큰, 작업당 최대 120장면·16,000자·생성 음성 30분, 활성 작업 최대 4개(실행 1개 포함).
 - 작업 상태는 queued, running, completed, partial, failed, interrupted다. completed 및 결과의 complete=true를 모두 확인해야 전체 대본이 완성된 것으로 간주한다.
