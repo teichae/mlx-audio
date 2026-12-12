@@ -186,7 +186,8 @@ def compact_narration(pcm: PCM, cuts: list[dict]) -> tuple[PCM, list[dict], list
         finish = min(cut_end, cut_start + scene["end"] - begin / pcm.rate)
         if finish <= start:
             raise ValueError("Empty compacted speech range")
-        scenes.append(dict(text=scene["text"], start=start, end=finish,
+        # Preserve scene identity and direction while rebasing only timing.
+        scenes.append(dict(scene, start=start, end=finish,
                            cutStart=cut_start, cutEnd=cut_end))
         parts.append(part)
         offset += part.frames
@@ -234,6 +235,8 @@ def write_bundle(directory: Path, pcm: PCM | None, scenes: list[dict], metadata:
                     name = f"segments/scene_{index:03}.wav"
                     (directory / name).write_bytes(part.encode())
                     files.append(name)
+                    rebased[index - 1]["segmentFile"] = name
+                    cuts[index - 1]["segmentFile"] = name
         else:
             # Audio-only requests or alignment failures keep raw audio.
             metadata.update(duration=pcm.duration, trimSilence=False, scenes=[],
