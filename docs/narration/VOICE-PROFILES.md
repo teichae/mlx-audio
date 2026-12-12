@@ -48,7 +48,6 @@
 | `documentary` | sohee | 다큐멘터리 | 청취 검증 필요 |
 | `gaming-ryan` | ryan | 남성 게임 진행 (실험) | 한국어 실험적 |
 | `news-aiden` | aiden | 남성 뉴스 진행 (실험) | 한국어 실험적 |
-
 | `sohee-bright` | sohee | 밝고 선명한 기본 여성 화자 | 청취 검증 필요 |
 | `sohee-natural` | sohee | 친근한 자연스러운 기본 여성 화자 | 청취 검증 필요 |
 | `sohee-professional` | sohee | 차분하고 전문적인 기본 여성 화자 | 청취 검증 필요 |
