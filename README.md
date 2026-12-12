@@ -37,6 +37,7 @@
 Voice Profile, 장면별 Instruct, 내레이션 Job API, SRT 및 장면별 WAV 내보내기, Codex용 CLI를 추가합니다.
 
 - [기획서 · 시스템 설계 및 로드맵](docs/narration/PLAN.md)
+- [Codex 제작 실행 지침 · 장면별 연출 및 JSON 요청](docs/narration/CODEX.md)
 - [활용 방법 · 설치, REST API, CLI, Codex 및 운영 가이드](docs/narration/USAGE.md)
 - [음성 프로필 카탈로그 · 18개 프리셋과 Instruct](docs/narration/VOICE-PROFILES.md)
 - [기존 TTS Studio 웹 UI 및 디버그 문서](mlx_audio/ui/TTS-STUDIO.md)
