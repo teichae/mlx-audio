@@ -79,7 +79,9 @@ CLI는 작업 ID 출력, 2초 간격 폴링, 상태 표시, ZIP 다운로드를 
 | CLI 옵션 | 기본값 | 설명 |
 |---|---|---|
 | --base-url | http://127.0.0.1:8000 | 서버 주소 |
-| --script-file | 필수 (신규 작업) | UTF-8 대본 경로 |
+| --script-file | 신규 작업 입력 중 하나 | UTF-8 대본 경로 |
+| --scenes-file | 신규 작업 입력 중 하나 | 장면 객체의 JSON 배열 |
+| --request-file | 신규 작업 입력 중 하나 | 전체 JSON 요청 객체 (생성 옵션 CLI 덮어쓰기 금지) |
 | --job-id | 필수 (기존 작업 조회 시) | 이전 Job ID로 폴링/다운로드 재개 |
 | --profile | gaming-sohee | 등록된 음성 프로필 |
 | --project-name | narration | 작업 표시 이름 |
@@ -139,7 +141,69 @@ python3 ~/mlx-audio/scripts/narration_client.py \
 }
 ```
 
-script만 필수이며 나머지는 기본값이 있다. voice_profile 기본은 gaming-sohee, project_name 기본은 narration이다. chunk_lines와 max_tokens를 생략하거나 null로 보내면 프로필 값을 사용한다. 알 수 없는 필드는 422로 거절된다. Seed, temperature, voice, instruct 등의 샘플링 설정은 프로필에 정의하며 Job 요청에 직접 전달하지 않는다. 정렬 언어 기본값은 korean으로 프로필의 lang_code와 자동 동기화되지는 않는다.
+script와 scenes 중 정확히 하나가 필수이며 나머지는 기본값이 있다. voice_profile 기본은 gaming-sohee, project_name 기본은 narration이다. chunk_lines와 max_tokens를 생략하거나 null로 보내면 프로필 값을 사용한다. 알 수 없는 필드는 422로 거절된다. Seed, temperature, voice 및 기본 Instruct는 프로필에 정의하며 Job 최상위 요청에 직접 전달하지 않는다. 장면별 Instruct는 scenes 배열에서 지정한다. 정렬 언어 기본값은 korean으로 프로필의 lang_code와 자동 동기화되지는 않는다.
+
+### 4.1.1 장면별 Instruct (Voice Direction)
+
+기존 텍스트 대본과 호환된다. 장면별 연출이 필요하면 `script` 대신
+`scenes`를 사용한다. 예시 대본은 [directed-shorts.json](examples/directed-shorts.json)이다.
+할인율과 게임 내용은 실제 판매 정보가 아닌 테스트용이다.
+
+```json
+{
+  "project_name": "indie-game-shorts",
+  "voice_profile": "sohee-bright",
+  "scenes": [
+    {"id": "intro", "text": "여러분, 이런 게임을 보신 적 있나요?", "instruct": "Curious and energetic, with a rising intonation."},
+    {"id": "gameplay", "text": "독특한 전투 시스템이 특징입니다.", "instruct": "Natural, friendly and informative."},
+    {"id": "discount", "text": "현재 팔십 퍼센트 할인 중입니다.", "instruct": "Emphasize the discount percentage with excitement.", "instruct_mode": "append"}
+  ],
+  "max_retries": 0,
+  "auto_align": true
+}
+```
+
+| 장면 필드 | 의미 |
+|---|---|
+| text | 필수 발화 텍스트. 연출 지시는 넣지 않는다. 공백과 줄바꿈을 단일 공백으로 정리한다. |
+| id | 선택. 생략 시 scene_001 등 요청 순서에 따라 자동 할당. 영문/숫자로 시작하는 영문·숫자·하이픈·밑줄 1~64자, 작업 내 중복 금지 |
+| instruct | 선택. 장면별 연출 지시, 최대 2,000자. 생략/빈 값은 기본 프로필 지시 유지 |
+| instruct_mode | append(기본): 프로필과 장면 지시 결합. replace: 비어 있지 않은 장면 지시로 기본 Instruct 대체 |
+
+결합 후 Instruct는 최대 2,000자다. 다른 지시는 별도 추론하고 동일한
+최종 지시를 가진 인접 장면만 chunk_lines(기본 2)까지 묶는다. 순서를
+재배열하지 않는다. 각 장면을 독립적으로 생성하고 싶으면 chunk_lines=1을
+사용한다. 음색·감정·강조의 실제 구현 정도는 모델에 따라 달라지며 정확한
+시간/피치 제어 또는 동일 음색을 보장하지 않는다. 0.6B CustomVoice의
+Instruct는 미지원이므로 연출 지시가 있으면 작업 등록 시 422를 반환한다.
+전체 장면 수와 텍스트 길이는 기존 제한(120장면, 16,000자)을 적용한다.
+
+전체 JSON 요청을 CLI에 그대로 전달한다.
+
+```bash
+cd ~/mlx-audio
+python3 scripts/narration_client.py \
+  --request-file docs/narration/examples/directed-shorts.json \
+  --output ./output/directed-shorts.zip
+```
+
+--request-file과 --profile, --max-retries 등의 생성 옵션을 함께 지정하지 않는다.
+변경할 때는 JSON 파일에서 수정한다. --scenes-file은 장면 배열 자체를 읽고
+나머지 작업 옵션은 기존 CLI 플래그로 전달한다.
+
+```bash
+python3 -c 'import json; print(json.dumps(json.load(open("docs/narration/examples/directed-shorts.json"))["scenes"], ensure_ascii=False))' > scenes.json
+python3 scripts/narration_client.py --scenes-file scenes.json \
+  --profile sohee-bright --max-retries 0 --output ./output/scenes-test.zip
+```
+
+REST API에서는 같은 JSON을 POST한다.
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8000/v1/audio/narrations \
+  -H 'Content-Type: application/json' \
+  --data-binary @docs/narration/examples/directed-shorts.json
+```
 
 ### 4.2 실제 대본 파일로 등록 및 조회
 
@@ -239,7 +303,11 @@ narration.json의 주요 필드:
 | generation.chunks | 실제 생성된 분할, 원본 PCM의 startFrame/endFrame |
 | sampleRate | 샘플레이트(Hz) |
 | duration / originalDuration | 편집용/원본 음성 길이(초) |
-| scenes | 최종 편집본 시간축의 장면 목록 |
+| plannedScenes | 요청된 전체 장면 ID, 텍스트, 개별/최종 Instruct (정렬 전에도 존재) |
+| generatedSceneIds | 생성에 성공한 장면 ID 목록 (정렬 성공과는 별개) |
+| scenes | 최종 편집본 시간축의 장면 목록, id/instruct/instructMode/effectiveInstruct, 장면 WAV가 공개된 경우 segmentFile |
+| generation.chunks[].sceneIds / sceneDirections | 분할별 장면 ID 및 연출 정보 |
+| generation.attempts[].sceneIds | 실제 시도에 포함된 장면 ID |
 | originalScenes | 원본 시간축에서 무음 축소에 사용한 컷 범위 |
 | files | 공개된 결과 파일 목록 |
 
@@ -272,8 +340,11 @@ Final Cut Pro에서는 narration.wav와 narration.srt를 함께 사용하거나 
   gaming-longform for detailed introductions, and camera-news for camera news.
 - Write a UTF-8 script.txt with one spoken scene per line. Verify factual
   claims, prices, sale deadlines, names and media rights separately.
-- Use an existing profile. Do not modify its sampling or Instruct without
-  explicit approval. Preserve the chosen profile within a video.
+- Use an existing profile. Do not modify its sampling or default Instruct without
+  explicit approval. Preserve the chosen profile within a video. For scene-level
+  direction, use scenes with unique IDs and short delivery instructions;
+  submit JSON via --request-file. Prefer sohee-bright or sohee-natural for
+  directed gaming videos. Check generatedSceneIds and scenes[].id in the result.
 - Run the CLI with --script-file, --profile, --project-name, --max-retries 2,
   and a new job-specific --output path.
 - Capture job_id and CLI exit status. If polling is interrupted, use --job-id
