@@ -2,11 +2,13 @@
 
 [기획서](PLAN.md) · [활용 및 운영 가이드](USAGE.md)
 
-기본 제공 12개 프로필의 선택 기준과 실제 Instruct를 정리한다. 이 문서의 Instruct는 [narration_api.py](../../mlx_audio/narration_api.py)의 BUILTIN_PROFILES 정의를 그대로 옮겼다. 한국어 스타일 설명은 의도한 표현이며 실제 합성 음성을 청취한 평가가 아니다. gaming-sohee 외 신규 프로필은 실제 청취 및 생성 안정성 테스트가 필요하다.
+기본 제공 18개 프로필의 선택 기준과 실제 Instruct를 정리한다. 이 문서의 Instruct는 [narration_api.py](../../mlx_audio/narration_api.py)의 BUILTIN_PROFILES 정의를 그대로 옮겼다. 한국어 스타일 설명은 의도한 표현이며 실제 합성 음성을 청취한 평가가 아니다. gaming-sohee 외 신규 프로필은 실제 청취 및 생성 안정성 테스트가 필요하다.
 
 ## 1. 프로필 선택 원칙
 
 프로필은 모델, 화자, 언어, 스타일 지시, 시드, 샘플링 및 분할 기준을 묶어 관리하는 재사용 가능한 설정이다. 하나의 영상에서는 동일 프로필 사용을 기본으로 한다. 같은 sohee 화자라도 Instruct, 대본, 시드 및 샘플링에 따라 목소리와 억양이 달라질 수 있다. 고정 Seed는 음색 보존이나 비트 단위 재현을 보장하지 않는다.
+
+기존 콘텐츠별 프로필 12개는 그대로 유지한다. 장면별 연출에는 신규 화자 중심 프로필 6개를 우선 사용한다. Voice Profile은 모델·화자·기본 발화 성격·시드·샘플링을 유지하고 Voice Direction은 scenes[].instruct에서 개별 장면의 감정·강약·속도 등을 지정한다. 기본 append 모드는 프로필 Instruct에 장면 지시를 결합하고, replace 모드는 장면 지시만 사용한다. [장면별 API 사용법](USAGE.md#411-장면별-instruct-voice-direction)을 참고한다.
 
 현재는 한국어 발음에 적합한 Sohee를 중심으로 구성했다. Ryan과 Aiden은 영어 네이티브 화자로 한국어 발화는 실험적이다. 같은 모델에서 다양한 Instruct를 시험하는 것이 초기 운영 목표이며 음색을 더 강하게 고정해야 할 때 참조 음성 복제를 별도 검토한다. 현재 통합 Job API는 CustomVoice만 지원하고 기존 UI/clone API의 참조 음성 복제는 통합되지 않았다.
 
@@ -46,6 +48,13 @@
 | `documentary` | sohee | 다큐멘터리 | 청취 검증 필요 |
 | `gaming-ryan` | ryan | 남성 게임 진행 (실험) | 한국어 실험적 |
 | `news-aiden` | aiden | 남성 뉴스 진행 (실험) | 한국어 실험적 |
+
+| `sohee-bright` | sohee | 밝고 선명한 기본 여성 화자 | 청취 검증 필요 |
+| `sohee-natural` | sohee | 친근한 자연스러운 기본 여성 화자 | 청취 검증 필요 |
+| `sohee-professional` | sohee | 차분하고 전문적인 기본 여성 화자 | 청취 검증 필요 |
+| `sohee-soft` | sohee | 부드럽고 따뜻한 기본 여성 화자 | 청취 검증 필요 |
+| `ryan-natural` | ryan | 친근한 기본 남성 화자 (실험) | 한국어 실험적 |
+| `aiden-professional` | aiden | 전문적인 기본 남성 화자 (실험) | 한국어 실험적 |
 
 ## 4. 상세 프로필 및 원문 Instruct
 
@@ -181,6 +190,72 @@ Speak in clear natural Korean as an engaging male gaming presenter. Maintain a c
 Speak in clear natural Korean as a male technology news presenter. Use a composed, neutral and professional tone, moderate pacing and precise pronunciation of names, technical terms and numbers. Avoid exaggerated emotions.
 ```
 
+### sohee-bright
+
+- 화자: `sohee` / 언어: `korean`
+- 의도한 톤: 밝고 선명한 기본 여성 화자
+- 추천 용도: 게임 숏폼, 활기 있는 소개
+- 검수 포인트: 기본 화자의 밝기와 명료함 유지, 장면별 감정·속도는 별도 Instruct
+
+```text
+Use a bright, clear, approachable Korean female speaking voice with natural articulation and a consistent speaker identity.
+```
+
+### sohee-natural
+
+- 화자: `sohee` / 언어: `korean`
+- 의도한 톤: 친근한 자연스러운 기본 여성 화자
+- 추천 용도: 게임 롱폼, 리뷰, 인터뷰 형식
+- 검수 포인트: 대화체의 자연스러움과 장면 연결
+
+```text
+Use a natural, friendly Korean female conversational voice with clear articulation and a consistent speaker identity.
+```
+
+### sohee-professional
+
+- 화자: `sohee` / 언어: `korean`
+- 의도한 톤: 차분하고 전문적인 기본 여성 화자
+- 추천 용도: 카메라 뉴스, 기술 뉴스, 정보 전달
+- 검수 포인트: 숫자 및 고유명사의 명료함
+
+```text
+Use a composed, credible Korean female speaking voice with clear pronunciation and a consistent speaker identity.
+```
+
+### sohee-soft
+
+- 화자: `sohee` / 언어: `korean`
+- 의도한 톤: 부드럽고 따뜻한 기본 여성 화자
+- 추천 용도: 다큐멘터리, 차분한 리뷰, 이야기 콘텐츠
+- 검수 포인트: 속삭임이나 과도하게 느린 발화 없이 자연스러운지 확인
+
+```text
+Use a warm, gentle Korean female speaking voice with natural articulation and a consistent speaker identity.
+```
+
+### ryan-natural
+
+- 화자: `ryan` / 언어: `korean`
+- 의도한 톤: 친근한 기본 남성 화자 (실험)
+- 추천 용도: 남성 진행의 게임·설명 콘텐츠
+- 검수 포인트: 영어 네이티브 화자의 한국어 발음 및 억양 검수
+
+```text
+Speak in clear natural Korean with a friendly male conversational voice and a consistent speaker identity.
+```
+
+### aiden-professional
+
+- 화자: `aiden` / 언어: `korean`
+- 의도한 톤: 전문적인 기본 남성 화자 (실험)
+- 추천 용도: 남성 진행의 기술 뉴스 및 정보 콘텐츠
+- 검수 포인트: 영어 네이티브 화자의 한국어 발음 및 억양 검수
+
+```text
+Speak in clear natural Korean with a composed, professional male speaking voice and a consistent speaker identity.
+```
+
 ## 5. 같은 대본으로 음성 비교하기
 
 실제 음성은 아래처럼 동일 대본과 동일 모델로 비교한다. 먼저 프로필을 조회하고, 새 파일 이름으로 실행한다. 아래는 예시이며 실제 생성 시간이나 음색을 보장하지 않는다.
@@ -215,6 +290,8 @@ done
 | 재현성 | 커밋, 모델, 대본, 프로필 및 실제 요청 저장 |
 
 Forced Alignment는 독립적인 ASR 검증이 아니다. 정렬 성공만으로 발화 내용이 정확하다고 결론 내리지 않는다.
+
+장면별 연출 비교에는 [directed-shorts.json](examples/directed-shorts.json)을 사용한다. 장면별 지시를 고정한 채 voice_profile만 변경하여 화자 기본 성격의 차이를 비교하고, 반대로 같은 프로필에서 장면 지시만 변경해 모델의 표현력을 검수한다. JSON 요청은 --request-file로 전달한다. 기존 프로필의 설정 자체를 변경하지 않는다.
 
 ## 6. 사용자 정의 프로필 등록
 
