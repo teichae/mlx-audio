@@ -9,13 +9,14 @@ import os
 import re
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable, Literal
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mlx_audio.narration import (
     PCM, align_scenes, normalized, speech_text, split_script, write_bundle, write_json,
@@ -61,6 +62,32 @@ BUILTIN_PROFILES = {
     profile.name: profile
     for profile in (
         BUILTIN,
+        VoiceProfile(
+            name="sohee-bright",
+            instruct="Use a bright, clear, approachable Korean female speaking voice with natural articulation and a consistent speaker identity.",
+        ),
+        VoiceProfile(
+            name="sohee-natural",
+            instruct="Use a natural, friendly Korean female conversational voice with clear articulation and a consistent speaker identity.",
+        ),
+        VoiceProfile(
+            name="sohee-professional",
+            instruct="Use a composed, credible Korean female speaking voice with clear pronunciation and a consistent speaker identity.",
+        ),
+        VoiceProfile(
+            name="sohee-soft",
+            instruct="Use a warm, gentle Korean female speaking voice with natural articulation and a consistent speaker identity.",
+        ),
+        VoiceProfile(
+            name="ryan-natural",
+            voice="ryan",
+            instruct="Speak in clear natural Korean with a friendly male conversational voice and a consistent speaker identity.",
+        ),
+        VoiceProfile(
+            name="aiden-professional",
+            voice="aiden",
+            instruct="Speak in clear natural Korean with a composed, professional male speaking voice and a consistent speaker identity.",
+        ),
         VoiceProfile(
             name="gaming-shorts",
             instruct="Speak like a lively Korean short-form gaming presenter. Open with a compelling hook, maintain a brisk rhythm, emphasize surprising features and important words, and finish with a clear punch. Keep articulation crisp and avoid shouting or exaggerated reactions.",
@@ -111,11 +138,28 @@ BUILTIN_PROFILES = {
 }
 
 
+class NarrationScene(BaseModel):
+    """One editing scene; the direction is never part of the spoken text."""
+
+    model_config = ConfigDict(extra="forbid")
+    id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+    text: str = Field(min_length=1, max_length=16000)
+    instruct: str | None = Field(default=None, max_length=2000)
+    instruct_mode: Literal["append", "replace"] = "append"
+
+    @model_validator(mode="after")
+    def validate_direction(self):
+        if self.instruct_mode == "replace" and not (self.instruct or "").strip():
+            raise ValueError("replace requires a nonempty scene instruct")
+        return self
+
+
 class NarrationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     project_name: str = Field(default="narration", min_length=1, max_length=120)
     voice_profile: str = Field(default="gaming-sohee", pattern=PROFILE_PATTERN)
-    script: str = Field(min_length=1, max_length=16000)
+    script: str | None = Field(default=None, min_length=1, max_length=16000)
+    scenes: list[NarrationScene] | None = Field(default=None, min_length=1, max_length=MAX_SCENES)
     chunk_lines: int | None = Field(default=None, ge=1, le=4)
     max_tokens: int | None = Field(default=None, ge=1, le=3750)
     max_retries: int = Field(default=2, ge=0, le=3)
@@ -128,6 +172,78 @@ class NarrationRequest(BaseModel):
     export_srt: bool = True
     export_segments: bool = True
     verbose: bool = False
+
+
+    @model_validator(mode="after")
+    def validate_input(self):
+        if (self.script is None) == (self.scenes is None):
+            raise ValueError("Provide exactly one of script or scenes")
+        return self
+
+
+@dataclass(frozen=True)
+class PlannedScene:
+    id: str
+    text: str
+    instruct: str | None
+    instruct_mode: str
+    effective_instruct: str
+
+    def metadata(self) -> dict:
+        return {
+            "id": self.id,
+            "text": self.text,
+            "instruct": self.instruct,
+            "instructMode": self.instruct_mode,
+            "effectiveInstruct": self.effective_instruct,
+        }
+
+
+def plan_narration(options: NarrationRequest, profile: VoiceProfile, lines: int) -> list[list[PlannedScene]]:
+    """Group consecutive scenes only when their effective directions match."""
+    if not 1 <= lines <= 4:
+        raise ValueError("chunk_lines must be 1-4")
+    structured = options.scenes is not None
+    scenes = options.scenes if structured else [
+        NarrationScene(text=text) for text in split_script(options.script or "")
+    ]
+    if not scenes or len(scenes) > MAX_SCENES:
+        raise ValueError(f"Script requires 1-{MAX_SCENES} nonempty text scenes")
+    if sum(len(scene.text) for scene in scenes) + len(scenes) - 1 > 16000:
+        raise ValueError("Total scene text exceeds 16000 characters")
+    seen = set()
+    groups: list[list[PlannedScene]] = []
+    for index, scene in enumerate(scenes, 1):
+        text = speech_text([scene.text]) if structured else scene.text
+        if not normalized(text):
+            raise ValueError(f"Scene {index} requires letters or numbers")
+        scene_id = scene.id or f"scene_{index:03}"
+        if scene_id in seen:
+            raise ValueError(f"Duplicate scene ID: {scene_id}")
+        seen.add(scene_id)
+        direction = (scene.instruct or "").strip() or None
+        base = profile.instruct
+        if direction and scene.instruct_mode == "replace":
+            effective = direction
+        elif direction and base.strip():
+            effective = (
+                base.rstrip()
+                + "\nFor this scene, prioritize the following delivery direction "
+                "while maintaining the same speaker identity: "
+                + direction
+            )
+        else:
+            effective = direction or base
+        if len(effective) > 2000:
+            raise ValueError(f"Scene {scene_id}: combined instruct exceeds 2000 characters")
+        if "0.6B" in profile.model and effective.strip():
+            raise ValueError("0.6B CustomVoice does not support instruct; select a 1.7B profile")
+        planned = PlannedScene(scene_id, text, direction, scene.instruct_mode, effective)
+        if (not groups or len(groups[-1]) >= lines
+                or groups[-1][0].effective_instruct != effective):
+            groups.append([])
+        groups[-1].append(planned)
+    return groups
 
 
 class TokenLimitError(RuntimeError):
@@ -243,23 +359,24 @@ class NarrationService:
             raise HTTPException(503, "Narration service is stopping")
         if len(self.tasks) >= MAX_ACTIVE_JOBS:
             raise HTTPException(429, "Narration queue is full")
-        scenes = split_script(request.script)
-        if not scenes or len(scenes) > MAX_SCENES or any(not normalized(s) for s in scenes):
-            raise HTTPException(422, f"Script requires 1-{MAX_SCENES} nonempty text scenes")
         profile = await self.get_profile(request.voice_profile)
         lines = request.chunk_lines or profile.chunk_lines
-        groups = [scenes[i:i+lines] for i in range(0, len(scenes), lines)]
+        try:
+            groups = plan_narration(request, profile, lines)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        planned = [scene.metadata() for group in groups for scene in group]
         job_id = uuid.uuid4().hex
         directory = self.root / "jobs" / job_id
         directory.mkdir(mode=0o700, parents=True)
         state = dict(job_id=job_id, project_name=request.project_name, status="queued",
                      phase="queued", created_at=time.time(), total_groups=len(groups),
-                     completed_groups=0, generated_chunks=0, total_scenes=len(scenes),
+                     completed_groups=0, generated_chunks=0, total_scenes=len(planned),
                      aligned_chunks=0, attempts=0, error=None, result_available=False,
                      status_url=f"/v1/audio/narrations/{job_id}",
                      result_url=f"/v1/audio/narrations/{job_id}/result",
                      download_url=f"/v1/audio/narrations/{job_id}/download")
-        write_json(directory / "request.json", {"request": request.model_dump(), "profile": profile.model_dump()})
+        write_json(directory / "request.json", {"request": request.model_dump(), "profile": profile.model_dump(), "plannedScenes": planned})
         self.save(directory, state)
         task = asyncio.create_task(self.run(directory, state, request, profile, groups, lines))
         self.tasks[job_id] = task
@@ -278,7 +395,7 @@ class NarrationService:
             raise Interrupted("Server is stopping")
 
     async def run(self, directory: Path, state: dict, options: NarrationRequest,
-                  profile: VoiceProfile, groups: list[list[str]], lines: int) -> None:
+                  profile: VoiceProfile, groups: list[list[PlannedScene]], lines: int) -> None:
         async with self.lock:
             try:
                 self.checkpoint()
@@ -290,7 +407,7 @@ class NarrationService:
                 self.save(directory, state, status="failed", phase="done", error=str(exc))
 
     async def generate(self, directory: Path, state: dict, options: NarrationRequest,
-                       profile: VoiceProfile, groups: list[list[str]], lines: int) -> None:
+                       profile: VoiceProfile, groups: list[list[PlannedScene]], lines: int) -> None:
         base = profile.model_dump(exclude={"name", "chunk_lines"})
         base.update(max_tokens=options.max_tokens or profile.max_tokens, require_eos=True,
                     stream=False, response_format="wav", verbose=options.verbose)
@@ -310,14 +427,21 @@ class NarrationService:
             write_json(directory / "attempts.json", {"attempts": attempts, "chunks": chunks})
             self.save(directory, state, attempts=len(attempts), generated_chunks=len(chunks))
 
-        async def one(texts: list[str], group: int, fallback: bool, seed_offset: int = 0) -> None:
+        async def one(planned: list[PlannedScene], group: int, fallback: bool, seed_offset: int = 0) -> None:
             nonlocal frame_offset, total_duration
+            texts = [scene.text for scene in planned]
+            scene_ids = [scene.id for scene in planned]
             initial = {**base, "input": speech_text(texts), "seed": (base["seed"] + seed_offset) % 2**32}
+            effective = planned[0].effective_instruct
+            if effective:
+                initial["instruct"] = effective
+            else:
+                initial.pop("instruct", None)
             for attempt in range(options.max_retries + 1):
                 self.checkpoint()
                 request = retry_request(initial, attempt)
                 self.save(directory, state, current_group=group, current_attempt=attempt + 1, fallback=fallback)
-                item = dict(group=group, fallback=fallback, attempt=attempt+1, request=request)
+                item = dict(group=group, fallback=fallback, attempt=attempt+1, request=request, sceneIds=scene_ids)
                 try:
                     data, request_id = await self.speech(request)
                     item["requestId"] = request_id
@@ -330,7 +454,8 @@ class NarrationService:
                         raise ValueError("Incompatible WAV formats")
                     path = directory / "chunks" / f"chunk_{len(parts)+1:03}.wav"
                     path.write_bytes(data)
-                    chunks.append(dict(request=request, sceneTexts=texts, startFrame=frame_offset,
+                    chunks.append(dict(request=request, sceneTexts=texts, sceneIds=scene_ids,
+                                       sceneDirections=[scene.metadata() for scene in planned], startFrame=frame_offset,
                                        endFrame=frame_offset+pcm.frames, requestId=request_id))
                     parts.append(pcm)
                     frame_offset += pcm.frames
@@ -352,8 +477,8 @@ class NarrationService:
                 except TokenLimitError:
                     if not options.max_retries or len(group) <= 1:
                         raise
-                    for j, text in enumerate(group, 1):
-                        await one([text], index, True, (options.max_retries + 1) * j)
+                    for j, scene in enumerate(group, 1):
+                        await one([scene], index, True, (options.max_retries + 1) * j)
                 completed_groups += 1
                 self.save(directory, state, completed_groups=completed_groups)
             except Interrupted:
@@ -378,7 +503,8 @@ class NarrationService:
                     chunk["alignmentRequestId"] = request_id
                     aligned = align_scenes(chunk["sceneTexts"], words, part.duration)
                     offset = chunk["startFrame"] / part.rate
-                    for scene in aligned:
+                    for scene, direction in zip(aligned, chunk["sceneDirections"], strict=True):
+                        scene.update(direction)
                         for key in ("start", "end", "cutStart", "cutEnd"):
                             scene[key] += offset
                     scenes.extend(aligned)
@@ -391,10 +517,13 @@ class NarrationService:
         complete = failure is None and alignment_error is None
         metadata = dict(
             job_id=state["job_id"], project_name=options.project_name, complete=complete,
-            request={**base, "input": options.script}, voiceProfile=profile.model_dump(),
+            request={**base, "input": options.script if options.script is not None else "\n".join(scene.text for group in groups for scene in group)},
+            voiceProfile=profile.model_dump(),
+            plannedScenes=[scene.metadata() for group in groups for scene in group],
+            generatedSceneIds=[scene_id for chunk in chunks for scene_id in chunk["sceneIds"]],
             language=options.alignment_language, alignmentRequested=options.auto_align,
             error=failure or alignment_error, generationError=failure, alignmentError=alignment_error,
-            generation=dict(mode="chunk", maxLines=lines, complete=failure is None,
+            generation=dict(mode="scenes" if options.scenes is not None else "chunk", maxLines=lines, complete=failure is None,
                             totalChunks=len(groups), completedGroups=completed_groups,
                             retryLimit=options.max_retries, attempts=attempts, chunks=chunks),
         )
