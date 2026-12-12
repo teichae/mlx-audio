@@ -1,14 +1,18 @@
 """CPU-only regression tests for narration API processing and job recovery."""
 
+import json
+import runpy
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from fastapi import HTTPException
+from pydantic import ValidationError
 from mlx_audio.narration import PCM, align_scenes, compact_narration, narration_cuts, split_script, write_json
-from mlx_audio.narration_api import BUILTIN_PROFILES, NarrationRequest, NarrationService, TokenLimitError, VoiceProfile
+from mlx_audio.narration_api import BUILTIN_PROFILES, NarrationRequest, NarrationService, TokenLimitError, VoiceProfile, plan_narration
 
 
 def wav_for(text):
@@ -54,6 +58,77 @@ class PCMTest(unittest.TestCase):
         self.assertEqual(split_script("첫째.\n\n둘째."), ["첫째.", "둘째."])
 
 
+class ScenePlanTest(unittest.TestCase):
+    def test_exclusive_inputs_and_invalid_directions(self):
+        for body in ({}, {"script": "첫째.", "scenes": [{"text": "둘째."}]},
+                     {"scenes": []}, {"scenes": [{"id": "../bad", "text": "첫째."}]},
+                     {"scenes": [{"text": "첫째.", "instruct_mode": "replace"}]}):
+            with self.subTest(body=body), self.assertRaises(ValidationError):
+                NarrationRequest(**body)
+
+    def test_grouping_inheritance_and_ids(self):
+        profile = BUILTIN_PROFILES["sohee-bright"]
+        options = NarrationRequest(scenes=[
+            {"id": "intro", "text": "첫째.", "instruct": "Curious."},
+            {"id": "detail", "text": "둘째.", "instruct": "Natural."},
+            {"text": "셋째.", "instruct": "Natural."},
+            {"id": "sale", "text": "넷째.", "instruct": "Curious."},
+            {"id": "outro", "text": "다섯째."},
+        ])
+        groups = plan_narration(options, profile, 2)
+        self.assertEqual([[s.id for s in g] for g in groups],
+                         [["intro"], ["detail", "scene_003"], ["sale"], ["outro"]])
+        self.assertTrue(groups[0][0].effective_instruct.startswith(profile.instruct))
+        self.assertTrue(groups[0][0].effective_instruct.endswith("Curious."))
+        self.assertEqual(groups[-1][0].effective_instruct, profile.instruct)
+        self.assertEqual(len(plan_narration(options, profile, 1)), 5)
+        replaced = NarrationRequest(scenes=[
+            {"text": "첫째.", "instruct": "Calm.", "instruct_mode": "replace"}
+        ])
+        self.assertEqual(plan_narration(replaced, profile, 2)[0][0].effective_instruct, "Calm.")
+
+    def test_duplicate_auto_id_length_and_unsupported_model(self):
+        profile = BUILTIN_PROFILES["sohee-bright"]
+        for body in (
+            {"scenes": [{"id": "scene_002", "text": "첫째."}, {"text": "둘째."}]},
+            {"scenes": [{"text": " ... "}]},
+            {"scenes": [{"text": "a" * 9000}, {"text": "b" * 9000}]},
+            {"scenes": [{"text": "첫째.", "instruct": "x" * 2000}]},
+        ):
+            with self.subTest(body=str(body)[:100]), self.assertRaises(ValueError):
+                plan_narration(NarrationRequest(**body), profile, 2)
+        small = VoiceProfile(name="small", model="mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit")
+        with self.assertRaises(ValueError):
+            plan_narration(NarrationRequest(scenes=[{"text": "첫째.", "instruct": "Calm."}]), small, 2)
+        self.assertEqual(plan_narration(NarrationRequest(script="첫째."), small, 2)[0][0].effective_instruct, "")
+
+
+class ClientPayloadTest(unittest.TestCase):
+    def test_scene_and_request_file(self):
+        client = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/narration_client.py"))
+        build = client["job_payload"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scenes.json"
+            scenes = [{"id": "intro", "text": "첫째.", "instruct": "Curious."}]
+            path.write_text(json.dumps(scenes), encoding="utf-8")
+            args = SimpleNamespace(request_file=None, scenes_file=path, script_file=None,
+                                   profile="sohee-bright", project_name=None, chunk_lines=None,
+                                   max_tokens=None, max_retries=0, alignment_language=None,
+                                   no_align=None, no_trim=None, verbose=None)
+            body = build(args)
+            self.assertEqual(body["scenes"], scenes)
+            self.assertEqual(body["voice_profile"], "sohee-bright")
+            self.assertEqual(body["max_retries"], 0)
+            self.assertNotIn("script", body)
+            full = {"voice_profile": "sohee-bright", "scenes": scenes, "max_retries": 0}
+            path.write_text(json.dumps(full), encoding="utf-8")
+            args.request_file = path
+            with self.assertRaises(ValueError):
+                build(args)
+            args.profile = args.max_retries = None
+            self.assertEqual(build(args), full)
+
+
 class JobTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -65,7 +140,9 @@ class JobTest(unittest.IsolatedAsyncioTestCase):
 
     async def run_job(self, speech, *, align=mock_align, **kwargs):
         service = NarrationService(speech, align, self.root)
-        response = await service.submit(NarrationRequest(script="첫째.\n둘째.\n셋째.\n넷째.", **kwargs))
+        if "scenes" not in kwargs and "script" not in kwargs:
+            kwargs["script"] = "첫째.\n둘째.\n셋째.\n넷째."
+        response = await service.submit(NarrationRequest(**kwargs))
         job_id = response["job_id"]
         await service.tasks[job_id]
         return service, await service.status(job_id), await service.result(job_id)
@@ -75,8 +152,8 @@ class JobTest(unittest.IsolatedAsyncioTestCase):
             self.fail("Listing profiles must not load or generate audio")
         service = NarrationService(speech, mock_align, self.root)
         profiles = (await service.list_profiles())["data"]
-        self.assertEqual(len(profiles), 12)
-        self.assertEqual(len({p["name"] for p in profiles}), 12)
+        self.assertEqual(len(profiles), 18)
+        self.assertEqual(len({p["name"] for p in profiles}), 18)
         expected = {"seed": 42, "temperature": 0.95, "top_p": 0.95,
                     "top_k": 40, "repetition_penalty": 1.0, "max_tokens": 512,
                     "chunk_lines": 2, "lang_code": "korean"}
@@ -117,6 +194,67 @@ class JobTest(unittest.IsolatedAsyncioTestCase):
         restarted = NarrationService(speech, mock_align, self.root)
         self.assertEqual((await restarted.get_profile("test-profile")).seed, 123)
         self.assertEqual((await restarted.status(state["job_id"]))["status"], "completed")
+
+    async def test_scene_directions_and_exported_ids(self):
+        async def speech(request):
+            self.calls.append(request)
+            return wav_for(request["input"]), "tts-id"
+        inputs = [
+            {"id": "intro", "text": "같은문장.", "instruct": "Curious."},
+            {"id": "detail", "text": "둘째.", "instruct": "Natural."},
+            {"id": "detail2", "text": "셋째.", "instruct": "Natural."},
+            {"id": "sale", "text": "같은문장.", "instruct": "Clear.", "instruct_mode": "replace"},
+        ]
+        service, state, result = await self.run_job(speech, scenes=inputs, voice_profile="sohee-bright", max_retries=0)
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["total_groups"], 3)
+        self.assertEqual([r["input"] for r in self.calls], ["같은문장.", "둘째. 셋째.", "같은문장."])
+        self.assertTrue(self.calls[0]["instruct"].endswith("Curious."))
+        self.assertTrue(self.calls[1]["instruct"].endswith("Natural."))
+        self.assertEqual(self.calls[2]["instruct"], "Clear.")
+        self.assertTrue(all(r["seed"] == 42 and r["voice"] == "sohee" and r["temperature"] == 0.95 for r in self.calls))
+        ids = [s["id"] for s in inputs]
+        self.assertEqual([s["id"] for s in result["scenes"]], ids)
+        self.assertEqual([s["id"] for s in result["originalScenes"]], ids)
+        self.assertEqual(result["generatedSceneIds"], ids)
+        self.assertEqual(result["scenes"][0]["effectiveInstruct"], self.calls[0]["instruct"])
+        self.assertEqual(result["generation"]["chunks"][1]["sceneIds"], ["detail", "detail2"])
+        self.assertEqual(result["generation"]["attempts"][2]["sceneIds"], ["sale"])
+        with zipfile.ZipFile(service.job_dir(state["job_id"]) / "result.zip") as bundle:
+            manifest = json.loads(bundle.read("narration.json"))
+            for index, scene in enumerate(manifest["scenes"], 1):
+                self.assertEqual(scene["segmentFile"], f"segments/scene_{index:03}.wav")
+                audio = PCM.read(bundle.read(scene["segmentFile"]))
+                self.assertAlmostEqual(audio.duration, scene["cutEnd"] - scene["cutStart"])
+
+    async def test_scene_fallback_preserves_directions_and_partial_ids(self):
+        async def speech(request):
+            self.calls.append(request)
+            if request["input"] in {"둘째. 셋째.", "셋째."}:
+                raise TokenLimitError("limit")
+            return wav_for(request["input"]), "tts-id"
+        inputs = [{"id": "intro", "text": "첫째."},
+                  {"id": "detail", "text": "둘째.", "instruct": "Calm."},
+                  {"id": "end", "text": "셋째.", "instruct": "Calm."}]
+        _, state, result = await self.run_job(speech, scenes=inputs, max_retries=1)
+        self.assertEqual(state["status"], "partial")
+        self.assertEqual(result["generatedSceneIds"], ["intro", "detail"])
+        self.assertEqual([s["id"] for s in result["plannedScenes"]], ["intro", "detail", "end"])
+        self.assertEqual([s["id"] for s in result["scenes"]], ["intro", "detail"])
+        self.assertTrue(all(r["instruct"].endswith("Calm.") for r in self.calls[1:]))
+        self.assertTrue(result["generation"]["attempts"][-1]["fallback"])
+        self.assertEqual(result["generation"]["attempts"][-1]["sceneIds"], ["end"])
+
+    async def test_invalid_scene_plan_rejected_before_job_creation(self):
+        async def speech(request):
+            self.fail("Invalid scene plans must not infer")
+        service = NarrationService(speech, mock_align, self.root)
+        with self.assertRaises(HTTPException) as caught:
+            await service.submit(NarrationRequest(scenes=[
+                {"id": "same", "text": "첫째."}, {"id": "same", "text": "둘째."}
+            ]))
+        self.assertEqual(caught.exception.status_code, 422)
+        self.assertFalse((self.root / "jobs").exists())
 
     async def test_retry_only_failed_group(self):
         async def speech(request):
