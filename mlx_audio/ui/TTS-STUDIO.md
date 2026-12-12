@@ -3,6 +3,7 @@
 ## 관련 문서
 
 - [내레이션 시스템 기획서 및 로드맵](../../docs/narration/PLAN.md)
+- [Codex 내레이션 제작 실행 지침](../../docs/narration/CODEX.md)
 - [REST API, CLI, Codex 활용 및 운영 가이드](../../docs/narration/USAGE.md)
 - [음성 프로필 상세 카탈로그 (18개)](../../docs/narration/VOICE-PROFILES.md)
 
