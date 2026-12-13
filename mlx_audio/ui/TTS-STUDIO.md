@@ -28,7 +28,9 @@ npm run build
 npm run start
 ```
 
-http://localhost:3000/text-to-speech
+http://localhost:3000/text-to-speech — 기존 TTS 및 참조 음성
+
+http://localhost:3000/narration — 서버 기반 내레이션 스튜디오. 왼쪽 메뉴 또는 TTS 화면의 내레이션 스튜디오 링크로 이동합니다.
 
 ## 생성 이력 / 참조 음성
 
@@ -133,9 +135,7 @@ Codex 등 외부 클라이언트는 아래 서버 통합 내레이션 API를 사
 - 기존 `POST /v1/audio/transcriptions`: multipart `file`, `model`,
   `text`, `language`, `response_format=ndjson`으로 Forced Aligner 호출.
 
-History는 기존 UI의 브라우저 로컬 기능입니다. 서버 내레이션 작업은 별도의
-로컬 디렉터리에 저장합니다. UI의 IndexedDB 이력과 서버 작업 이력의 동기화,
-MCP 및 FCPXML 자동 생성은 아직 구현하지 않았습니다.
+기존 TTS 화면 History는 브라우저 로컬 기능입니다. 신규 내레이션 스튜디오의 작업 이력은 Codex와 같은 서버 저장소를 조회합니다. 기존 IndexedDB 이력은 자동 이전하지 않습니다. MCP 및 FCPXML 자동 생성은 아직 구현하지 않았습니다.
 
 ## Codex / 서버 내레이션 API
 
@@ -223,8 +223,7 @@ python3 scripts/narration_client.py \
   --output ./output/directed-shorts.zip
 ```
 
-장면 ID와 실제 지시는 결과 JSON에 기록됩니다. 웹 UI는 아직 이 구조의
-편집 기능을 지원하지 않습니다. 세부 계약은 [활용 가이드](../../docs/narration/USAGE.md)를 확인하세요.
+장면 ID와 실제 지시는 결과 JSON에 기록됩니다. 웹 내레이션 스튜디오는 프로필 조회/복제 저장, 일반 대본 및 장면별 편집, 순서 변경, JSON 가져오기/저장, 요청 미리보기, 미리 듣기, 서버 작업 이력과 진행 상태, WAV/SRT/ZIP 다운로드를 지원합니다. 완료·정렬된 작업의 장면 재생성은 다른 장면의 PCM을 재사용해 새 수정본으로 저장하며 원본을 덮어쓰지 않습니다. 세부 계약은 [활용 가이드](../../docs/narration/USAGE.md)를 확인하세요.
 
 ### 작업 실행
 
@@ -258,7 +257,10 @@ POST는 HTTP 202와 `job_id`, `status_url`, `result_url`, `download_url`을
 | GET | /v1/audio/voice-profiles/{name} | 프로필 조회 |
 | POST | /v1/audio/voice-profiles | 새 CustomVoice 프로필 저장 (기존 이름은 409) |
 | POST | /v1/audio/narrations | 작업 등록 |
+| GET | /v1/audio/narrations | 공통 서버 작업 목록 |
 | GET | /v1/audio/narrations/{job_id} | 진행 상태 |
+| GET | /v1/audio/narrations/{job_id}/request | 원본 요청과 프로필 스냅샷 |
+| POST | /v1/audio/narrations/{job_id}/scenes/{scene_id}/regenerate | 개별 장면 수정본 Job |
 | GET | /v1/audio/narrations/{job_id}/result | JSON 결과/파일 URL |
 | GET | /v1/audio/narrations/{job_id}/download | ZIP |
 | GET | /v1/audio/narrations/{job_id}/files/{name} | 결과 파일 개별 다운로드 |
