@@ -140,6 +140,54 @@ def align_scenes(texts: list[str], words: list[dict], duration: float) -> list[d
     return scenes
 
 
+def reusable_scene_audio(pcm: PCM, result: dict, exclude: str) -> dict[str, tuple[PCM, dict, dict]]:
+    """Recover raw (pre-trim) scene PCM and timing from a complete source job.
+
+    Original scene speech bounds survive trimming; reconstruct the original
+    chunk-local midpoint cuts. Use frame boundaries, not compressed segments.
+    No inference or audio modification is performed for unchanged scenes.
+    """
+    ids = result["generatedSceneIds"]
+    original = result["originalScenes"]
+    if (not result.get("complete") or not result.get("alignmentComplete")
+            or len(ids) != len(set(ids))
+            or [scene.get("id") for scene in original] != ids or exclude not in ids):
+        raise ValueError("Source job has no complete scene alignment")
+    by_id = {scene["id"]: scene for scene in original}
+    reused = {}
+    cursor = 0
+    ordered = []
+    for chunk in result["generation"]["chunks"]:
+        begin, end = chunk["startFrame"], chunk["endFrame"]
+        chunk_ids = chunk["sceneIds"]
+        if (not chunk_ids or begin != cursor or not begin < end <= pcm.frames):
+            raise ValueError("Invalid source chunk frame ranges")
+        ordered.extend(chunk_ids)
+        scenes = [by_id[scene_id] for scene_id in chunk_ids]
+        edges = [begin]
+        for prev, following in zip(scenes, scenes[1:]):
+            edges.append(pcm.frame((prev["end"] + following["start"]) / 2))
+        edges.append(end)
+        for i, scene in enumerate(scenes):
+            first, last = edges[i:i+2]
+            if not begin <= first < last <= end:
+                raise ValueError("Invalid source scene frame ranges")
+            start = max(0.0, scene["start"] - first / pcm.rate)
+            finish = min((last - first) / pcm.rate, scene["end"] - first / pcm.rate)
+            if not math.isfinite(start) or not math.isfinite(finish) or finish <= start:
+                raise ValueError("Invalid source scene speech bounds")
+            if scene["id"] == exclude:
+                continue
+            part = PCM(pcm.rate, pcm.channels, pcm.data[first*pcm.block_align:last*pcm.block_align])
+            aligned = dict(scene, start=start, end=finish, cutStart=0.0, cutEnd=part.duration)
+            aligned.pop("segmentFile", None)
+            reused[scene["id"]] = (part, aligned, chunk)
+        cursor = end
+    if ordered != ids or cursor != pcm.frames:
+        raise ValueError("Source scene IDs or PCM coverage do not match")
+    return reused
+
+
 def narration_cuts(pcm: PCM, scenes: list[dict], trim: bool) -> list[dict]:
     cuts = [dict(scene) for scene in scenes]
     if not trim or not cuts:
