@@ -1,6 +1,7 @@
 "use client"
 
 import type React from "react"
+import Link from "next/link"
 
 import { useState, useRef, useEffect } from "react"
 import { ChevronDown, Download, ThumbsUp, ThumbsDown, Play, Pause, RefreshCw } from "lucide-react"
@@ -756,7 +757,7 @@ export default function SpeechSynthesis() {
       <div className="flex flex-1 overflow-hidden">
         {/* Text Input Area */}
         <div className="flex-1 overflow-auto border-r border-gray-200 dark:border-gray-700 p-6">
-          <h1 className="mb-6 text-2xl font-bold">음성 합성 (TTS)</h1>
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3"><h1 className="text-2xl font-bold">음성 합성 (TTS)</h1><Link href="/narration" className="rounded-md border border-gray-300 px-3 py-2 text-sm hover:bg-gray-50 dark:border-gray-700 dark:hover:bg-gray-800">내레이션 스튜디오 · 장면별 연출</Link></div>
           <textarea
             className="min-h-[200px] w-full resize-none rounded-md border border-gray-200 dark:border-gray-700 p-4 text-gray-700 dark:text-gray-200 bg-white dark:bg-gray-800 focus:border-blue-500 focus:outline-none"
             value={text}
