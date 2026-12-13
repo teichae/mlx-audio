@@ -172,12 +172,14 @@ function parseScene(value: unknown, index: number): SceneInput {
 
 /** Accept only the supported API fields, and preserve all generation options. */
 export function parseRequest(value: unknown, defaults: RequestOptions = DEFAULT_OPTIONS): Draft {
-  const input = objectValue(Array.isArray(value) ? { scenes: value } : value, "요청")
+  const arrayInput = Array.isArray(value)
+  const input = objectValue(arrayInput ? { scenes: value } : value, "요청")
   rejectExtra(input, [...Object.keys(DEFAULT_OPTIONS), "scenes", "script"], "요청")
   const hasScript = input.script != null
   const hasScenes = input.scenes != null
   if (hasScript === hasScenes) throw new Error("script 또는 scenes 중 하나만 입력하세요.")
-  const options = { ...defaults }
+  // Full requests follow server defaults; array imports retain the editor options.
+  const options = arrayInput ? { ...defaults } : { ...DEFAULT_OPTIONS, voice_profile: "gaming-sohee" }
   if (input.project_name !== undefined) options.project_name = stringValue(input.project_name, "프로젝트", 120)
   if (input.voice_profile !== undefined) options.voice_profile = stringValue(input.voice_profile, "프로필", 64)
   if (!NAME_PATTERN.test(options.voice_profile)) throw new Error("프로필 이름 형식이 올바르지 않습니다.")
@@ -199,6 +201,12 @@ export function parseRequest(value: unknown, defaults: RequestOptions = DEFAULT_
   if (new Set(scenes.map(scene => scene.id)).size !== scenes.length) throw new Error("장면 ID가 중복됩니다.")
   if (scenes.reduce((sum, scene) => sum + scene.text.length, scenes.length - 1) > 16000) throw new Error("전체 장면 대본은 최대 16,000자입니다.")
   return { ...options, mode: "scenes", script: "", scenes }
+}
+
+export function optionsFromDraft(draft: Draft): RequestOptions {
+  const { mode, script, scenes, ...options } = draft
+  void mode; void script; void scenes
+  return options
 }
 
 export function requestFromDraft(draft: Draft): NarrationRequest {
