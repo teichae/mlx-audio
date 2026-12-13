@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mlx_audio.narration import (
-    PCM, align_scenes, normalized, speech_text, split_script, write_bundle, write_json,
+    PCM, align_scenes, normalized, speech_text, split_script, write_bundle, write_json, reusable_scene_audio,
 )
 
 ALIGNER = "mlx-community/Qwen3-ForcedAligner-0.6B-8bit"
@@ -294,6 +294,9 @@ class NarrationService:
         self.router.add_api_route("/voice-profiles", self.create_profile, methods=["POST"], status_code=201)
         self.router.add_api_route("/voice-profiles/{name}", self.get_profile, methods=["GET"])
         self.router.add_api_route("/narrations", self.submit, methods=["POST"], status_code=202)
+        self.router.add_api_route("/narrations", self.list_jobs, methods=["GET"])
+        self.router.add_api_route("/narrations/{job_id}/request", self.job_request, methods=["GET"])
+        self.router.add_api_route("/narrations/{job_id}/scenes/{scene_id}/regenerate", self.regenerate, methods=["POST"], status_code=202)
         self.router.add_api_route("/narrations/{job_id}", self.status, methods=["GET"])
         self.router.add_api_route("/narrations/{job_id}/result", self.result, methods=["GET"])
         self.router.add_api_route("/narrations/{job_id}/download", self.download, methods=["GET"])
@@ -354,12 +357,72 @@ class NarrationService:
                       error="Server restarted before the job finished")
         return state
 
+    async def list_jobs(self, limit: int = 30, offset: int = 0) -> dict:
+        if not 1 <= limit <= 100 or offset < 0:
+            raise HTTPException(422, "limit must be 1-100 and offset nonnegative")
+        jobs = []
+        for path in (self.root / "jobs").glob("*/job.json"):
+            try:
+                if not re.fullmatch(r"[0-9a-f]{32}", path.parent.name):
+                    continue
+                state = await self.status(path.parent.name)
+                jobs.append(state)
+            except (OSError, ValueError, KeyError, HTTPException):
+                continue
+        jobs.sort(key=lambda item: (item.get("created_at", 0), item["job_id"]), reverse=True)
+        return {"data": jobs[offset:offset+limit], "total": len(jobs), "limit": limit, "offset": offset}
+
+    async def job_request(self, job_id: str) -> dict:
+        path = self.job_dir(job_id) / "request.json"
+        if not path.is_file():
+            raise HTTPException(404, "Job request not found")
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    async def regenerate(self, job_id: str, scene_id: str, scene: NarrationScene) -> dict:
+        """Create an immutable revision; the source job is never overwritten."""
+        source_state = await self.status(job_id)
+        if source_state["status"] != "completed":
+            raise HTTPException(409, "Only completed jobs can be revised")
+        result = await self.result(job_id)
+        snapshot = await self.job_request(job_id)
+        planned = result.get("plannedScenes", [])
+        ids = result.get("generatedSceneIds", [])
+        if (not result.get("complete") or not result.get("alignmentComplete")
+                or not planned or [item.get("id") for item in planned] != ids
+                or [item.get("id") for item in result.get("originalScenes", [])] != ids
+                or not (self.job_dir(job_id) / "original.wav").is_file()):
+            raise HTTPException(409, "Source job requires complete scene IDs, raw audio and alignment")
+        if scene_id not in ids:
+            raise HTTPException(404, "Scene not found")
+        if scene.id is not None and scene.id != scene_id:
+            raise HTTPException(422, "Replacement ID must match source scene ID")
+        scenes = [
+            dict(id=item["id"], text=item["text"], instruct=item.get("instruct"),
+                 instruct_mode=item.get("instructMode", "append"))
+            if item["id"] != scene_id else {**scene.model_dump(), "id": scene_id}
+            for item in planned
+        ]
+        profile = VoiceProfile.model_validate(snapshot["profile"])
+        try:
+            options = NarrationRequest.model_validate({
+                **snapshot["request"], "script": None, "scenes": scenes,
+                "chunk_lines": 1, "auto_align": True,
+            })
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        # Use the exact saved profile, not a possibly changed named preset.
+        return await self.submit_job(options, profile, revision=(job_id, scene_id))
+
     async def submit(self, request: NarrationRequest) -> dict:
+        profile = await self.get_profile(request.voice_profile)
+        return await self.submit_job(request, profile)
+
+    async def submit_job(self, request: NarrationRequest, profile: VoiceProfile,
+                         revision: tuple[str, str] | None = None) -> dict:
         if self.closing:
             raise HTTPException(503, "Narration service is stopping")
         if len(self.tasks) >= MAX_ACTIVE_JOBS:
             raise HTTPException(429, "Narration queue is full")
-        profile = await self.get_profile(request.voice_profile)
         lines = request.chunk_lines or profile.chunk_lines
         try:
             groups = plan_narration(request, profile, lines)
@@ -376,9 +439,13 @@ class NarrationService:
                      status_url=f"/v1/audio/narrations/{job_id}",
                      result_url=f"/v1/audio/narrations/{job_id}/result",
                      download_url=f"/v1/audio/narrations/{job_id}/download")
-        write_json(directory / "request.json", {"request": request.model_dump(), "profile": profile.model_dump(), "plannedScenes": planned})
+        snapshot = {"request": request.model_dump(), "profile": profile.model_dump(), "plannedScenes": planned}
+        if revision:
+            state.update(parent_job_id=revision[0], regenerated_scene_id=revision[1])
+            snapshot["revision"] = {"parentJobId": revision[0], "sceneId": revision[1]}
+        write_json(directory / "request.json", snapshot)
         self.save(directory, state)
-        task = asyncio.create_task(self.run(directory, state, request, profile, groups, lines))
+        task = asyncio.create_task(self.run(directory, state, request, profile, groups, lines, revision))
         self.tasks[job_id] = task
         task.add_done_callback(lambda done: self.finished(job_id, done))
         return dict(state)
@@ -395,24 +462,35 @@ class NarrationService:
             raise Interrupted("Server is stopping")
 
     async def run(self, directory: Path, state: dict, options: NarrationRequest,
-                  profile: VoiceProfile, groups: list[list[PlannedScene]], lines: int) -> None:
+                  profile: VoiceProfile, groups: list[list[PlannedScene]], lines: int,
+                  revision: tuple[str, str] | None = None) -> None:
         async with self.lock:
             try:
                 self.checkpoint()
                 self.save(directory, state, status="running", phase="generating")
-                await self.generate(directory, state, options, profile, groups, lines)
+                reused = {}
+                if revision:
+                    source = self.job_dir(revision[0])
+                    manifest = json.loads((source / "narration.json").read_text(encoding="utf-8"))
+                    original = PCM.read((source / "original.wav").read_bytes())
+                    reused = reusable_scene_audio(original, manifest, revision[1])
+                    del original
+                await self.generate(directory, state, options, profile, groups, lines, reused)
             except Interrupted as exc:
                 self.save(directory, state, status="interrupted", phase="done", error=str(exc))
             except Exception as exc:
                 self.save(directory, state, status="failed", phase="done", error=str(exc))
 
     async def generate(self, directory: Path, state: dict, options: NarrationRequest,
-                       profile: VoiceProfile, groups: list[list[PlannedScene]], lines: int) -> None:
+                       profile: VoiceProfile, groups: list[list[PlannedScene]], lines: int,
+                       reused: dict[str, tuple[PCM, dict, dict]] | None = None) -> None:
         base = profile.model_dump(exclude={"name", "chunk_lines"})
         base.update(max_tokens=options.max_tokens or profile.max_tokens, require_eos=True,
                     stream=False, response_format="wav", verbose=options.verbose)
         if not base["instruct"]:
             del base["instruct"]
+        reused = reused or {}
+        reused_ids: list[str] = []
         parts: list[PCM] = []
         chunks: list[dict] = []
         attempts: list[dict] = []
@@ -429,6 +507,30 @@ class NarrationService:
 
         async def one(planned: list[PlannedScene], group: int, fallback: bool, seed_offset: int = 0) -> None:
             nonlocal frame_offset, total_duration
+            self.checkpoint()
+            if len(planned) == 1 and planned[0].id in reused:
+                scene = planned[0]
+                pcm, aligned, source_chunk = reused[scene.id]
+                if total_duration + pcm.duration > MAX_AUDIO_SECONDS:
+                    raise ValueError("Job exceeds 30 minutes of audio")
+                if parts and (pcm.rate, pcm.channels) != (parts[0].rate, parts[0].channels):
+                    raise ValueError("Incompatible WAV formats")
+                path = directory / "chunks" / f"chunk_{len(parts)+1:03}.wav"
+                path.write_bytes(pcm.encode())
+                chunks.append(dict(
+                    request=source_chunk["request"], sceneTexts=[scene.text], sceneIds=[scene.id],
+                    sceneDirections=[scene.metadata()], startFrame=frame_offset,
+                    endFrame=frame_offset + pcm.frames, requestId=source_chunk.get("requestId"),
+                    alignmentRequestId=source_chunk.get("alignmentRequestId"),
+                    reusedFrom={"jobId": state["parent_job_id"], "sceneId": scene.id},
+                ))
+                parts.append(pcm)
+                frame_offset += pcm.frames
+                total_duration += pcm.duration
+                reused_ids.append(scene.id)
+                write_json(directory / "attempts.json", {"attempts": attempts, "chunks": chunks})
+                self.save(directory, state, generated_chunks=len(chunks), reused_scenes=len(reused_ids))
+                return
             texts = [scene.text for scene in planned]
             scene_ids = [scene.id for scene in planned]
             initial = {**base, "input": speech_text(texts), "seed": (base["seed"] + seed_offset) % 2**32}
@@ -498,10 +600,13 @@ class NarrationService:
             for index, (part, chunk) in enumerate(zip(parts, chunks), 1):
                 self.checkpoint()
                 try:
-                    words, request_id = await self.align(part.encode(), speech_text(chunk["sceneTexts"]),
-                                                          options.alignment_language, options.verbose)
-                    chunk["alignmentRequestId"] = request_id
-                    aligned = align_scenes(chunk["sceneTexts"], words, part.duration)
+                    if "reusedFrom" in chunk:
+                        aligned = [dict(reused[chunk["sceneIds"][0]][1])]
+                    else:
+                        words, request_id = await self.align(part.encode(), speech_text(chunk["sceneTexts"]),
+                                                              options.alignment_language, options.verbose)
+                        chunk["alignmentRequestId"] = request_id
+                        aligned = align_scenes(chunk["sceneTexts"], words, part.duration)
                     offset = chunk["startFrame"] / part.rate
                     for scene, direction in zip(aligned, chunk["sceneDirections"], strict=True):
                         scene.update(direction)
@@ -527,6 +632,11 @@ class NarrationService:
                             totalChunks=len(groups), completedGroups=completed_groups,
                             retryLimit=options.max_retries, attempts=attempts, chunks=chunks),
         )
+        if "parent_job_id" in state:
+            metadata["revision"] = {
+                "parentJobId": state["parent_job_id"], "sceneId": state["regenerated_scene_id"],
+                "reusedSceneIds": reused_ids,
+            }
         self.save(directory, state, phase="exporting")
         # CPU-only work does not occupy the inference broker.
         await asyncio.to_thread(write_bundle, directory, pcm, scenes, metadata,
