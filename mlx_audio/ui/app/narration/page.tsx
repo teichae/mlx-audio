@@ -5,7 +5,7 @@ import Link from "next/link"
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import {
   API_BASE, ALIGN_LANGUAGES, api, artifactUrl, blankScene, effectiveInstruct,
-  initialDraft, jobPath, parseRequest, requestFromDraft, saveBlob, saveJson,
+  initialDraft, jobPath, optionsFromDraft, parseRequest, requestFromDraft, saveBlob, saveJson,
   terminal, validateProfileDirections,
   type Draft, type Job, type JobList, type NarrationRequest, type Result,
   type SceneInput, type SceneResult, type Snapshot, type VoiceProfile,
@@ -23,11 +23,11 @@ const languages: Record<string, string> = { korean: "한국어", english: "영�
 function errorText(error: unknown) { return error instanceof Error ? error.message : String(error) }
 function seconds(n?: number | null) { return typeof n === "number" && Number.isFinite(n) ? n.toFixed(2) + "초" : "—" }
 
-function SceneEditor({ scene, change, disabled, profile }: {
-  scene: SceneInput; change: (scene: SceneInput) => void; disabled?: boolean; profile?: VoiceProfile
+function SceneEditor({ scene, change, disabled, profile, lockId }: {
+  scene: SceneInput; change: (scene: SceneInput) => void; disabled?: boolean; profile?: VoiceProfile; lockId?: boolean
 }) {
   return <div className="space-y-3">
-    <label className="block text-sm">장면 ID<input className={field} value={scene.id} maxLength={64} disabled={disabled} onChange={e => change({ ...scene, id: e.target.value })}/></label>
+    <label className="block text-sm">장면 ID<input className={field} value={scene.id} maxLength={64} disabled={disabled || lockId} onChange={e => change({ ...scene, id: e.target.value })}/></label>
     <label className="block text-sm">대본<textarea className={field} rows={3} value={scene.text} disabled={disabled} onChange={e => change({ ...scene, text: e.target.value })}/></label>
     <label className="block text-sm">장면별 Instruct<textarea className={field} rows={3} maxLength={2000} placeholder="예: Curious and energetic, with a rising intonation." value={scene.instruct} disabled={disabled} onChange={e => change({ ...scene, instruct: e.target.value })}/></label>
     <label className="block text-sm">연출 적용 방식<select className={field} value={scene.instruct_mode} disabled={disabled} onChange={e => change({ ...scene, instruct_mode: e.target.value as SceneInput["instruct_mode"] })}><option value="append">기본 프로필 + 장면 지시 (Append)</option><option value="replace">장면 지시만 적용 (Replace)</option></select></label>
@@ -180,8 +180,7 @@ export default function NarrationPage() {
     setError(""); setNotice("")
     try {
       if (file.size > 2 * 1024 * 1024) throw new Error("JSON 파일은 2MiB 이하로 가져오세요.")
-      const { mode: _mode, script: _script, scenes: _scenes, ...options } = draft
-      const parsed = parseRequest(JSON.parse(await file.text()), options)
+      const parsed = parseRequest(JSON.parse(await file.text()), optionsFromDraft(draft))
       setDraft(parsed)
       setNotice("JSON 대본을 불러왔습니다. 생성 전 프로필과 연출을 확인하세요.")
     } catch (err) { setError(errorText(err)) }
@@ -317,7 +316,7 @@ export default function NarrationPage() {
                   <div className={muted + " font-mono"}>{item.job_id.slice(0,12)}…</div>
                 </button>)}
               </div>
-              <div className="flex items-center justify-between"><button className={button} disabled={offset === 0} onClick={() => setOffset(Math.max(0,offset-30))}>이전</button><span className={muted}>{history.total}개 · {offset+1}~{Math.min(offset+30,history.total)}</span><button className={button} disabled={offset+30 >= history.total} onClick={() => setOffset(offset+30)}>다음</button></div>
+              <div className="flex items-center justify-between"><button className={button} disabled={offset === 0} onClick={() => setOffset(Math.max(0,offset-30))}>이전</button><span className={muted}>{history.total}개 · {history.total ? offset+1 : 0}~{Math.min(offset+30,history.total)}</span><button className={button} disabled={offset+30 >= history.total} onClick={() => setOffset(offset+30)}>다음</button></div>
             </div>
             <div className={panel + " space-y-3"}>
               <h2 className="font-semibold">작업 진행 및 결과</h2>
@@ -345,7 +344,7 @@ export default function NarrationPage() {
                     {scene.effectiveInstruct && <details className={muted}><summary>실제 Instruct</summary><p className="whitespace-pre-wrap break-words">{scene.effectiveInstruct}</p></details>}
                     {scene.segmentFile && result.files.includes(scene.segmentFile) && <audio controls preload="none" className="w-full" src={artifactUrl(job.job_id,scene.segmentFile)}/>}
                     {revisionSupported && scene.id && <button className={button} disabled={busy} onClick={() => beginRevision(scene)}>이 장면만 재생성</button>}
-                    {revision?.id === scene.id && revision && <div className="space-y-2 border-t pt-3"><p className={muted}>원본의 프로필 스냅샷을 유지합니다. 수정된 장면만 추론하고 새 Job으로 WAV/SRT를 재구성합니다.</p><SceneEditor scene={revision} change={value => setRevision({ ...value, id: revision.id })} profile={result.voiceProfile}/><div className="flex gap-2"><button className={primary} disabled={busy} onClick={() => void regenerate()}>수정본 생성</button><button className={button} onClick={() => setRevision(null)}>취소</button></div></div>}
+                    {revision?.id === scene.id && revision && <div className="space-y-2 border-t pt-3"><p className={muted}>원본의 프로필 스냅샷을 유지합니다. 수정된 장면만 추론하고 새 Job으로 WAV/SRT를 재구성합니다.</p><SceneEditor scene={revision} change={value => setRevision({ ...value, id: revision.id })} profile={result.voiceProfile} lockId/><div className="flex gap-2"><button className={primary} disabled={busy} onClick={() => void regenerate()}>수정본 생성</button><button className={button} onClick={() => setRevision(null)}>취소</button></div></div>}
                   </div>)}</div>}
                   {!revisionSupported && <p className={muted}>개별 장면 재생성에는 장면 ID와 완전한 정렬·원본 WAV가 있는 완료 작업이 필요합니다.</p>}
                 </>}
