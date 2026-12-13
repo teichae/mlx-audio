@@ -256,6 +256,86 @@ class JobTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status_code, 422)
         self.assertFalse((self.root / "jobs").exists())
 
+    async def test_history_and_request_snapshot(self):
+        async def speech(request):
+            return wav_for(request["input"]), "tts-id"
+        service, state, _ = await self.run_job(speech, project_name="history-test")
+        listed = await service.list_jobs()
+        self.assertEqual(listed["total"], 1)
+        self.assertEqual(listed["data"][0]["job_id"], state["job_id"])
+        self.assertEqual((await service.list_jobs(limit=1, offset=1))["data"], [])
+        snapshot = await service.job_request(state["job_id"])
+        self.assertEqual(snapshot["request"]["project_name"], "history-test")
+        self.assertEqual(snapshot["profile"]["seed"], 42)
+        restarted = NarrationService(speech, mock_align, self.root)
+        self.assertEqual((await restarted.list_jobs())["data"][0]["status"], "completed")
+        with self.assertRaises(HTTPException):
+            await service.list_jobs(limit=101)
+
+    async def test_revision_reuses_grouped_raw_scenes_and_preserves_parent(self):
+        aligned_calls = []
+        async def speech(request):
+            self.calls.append(request)
+            return wav_for(request["input"]), f"tts-{len(self.calls)}"
+        async def align(data, text, language, verbose):
+            aligned_calls.append(text)
+            return await mock_align(data, text, language, verbose)
+        inputs = [{"id": "intro", "text": "첫째."}, {"id": "detail", "text": "둘째."},
+                  {"id": "end", "text": "셋째."}]
+        service, parent, original = await self.run_job(speech, align=align, scenes=inputs,
+                                                       voice_profile="sohee-bright", max_retries=0)
+        parent_dir = service.job_dir(parent["job_id"])
+        parent_zip = (parent_dir / "result.zip").read_bytes()
+        source_pcm = PCM.read((parent_dir / "original.wav").read_bytes())
+        from mlx_audio.narration import reusable_scene_audio
+        expected = reusable_scene_audio(source_pcm, original, "detail")
+        self.calls.clear()
+        aligned_calls.clear()
+        from mlx_audio.narration_api import NarrationScene
+        created = await service.regenerate(parent["job_id"], "detail", NarrationScene(
+            id="detail", text="둘째 내용 변경.", instruct="Calm.", instruct_mode="replace"))
+        await service.tasks[created["job_id"]]
+        state = await service.status(created["job_id"])
+        result = await service.result(created["job_id"])
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["parent_job_id"], parent["job_id"])
+        self.assertEqual([call["input"] for call in self.calls], ["둘째 내용 변경."])
+        self.assertEqual(self.calls[0]["instruct"], "Calm.")
+        self.assertEqual(aligned_calls, ["둘째 내용 변경."])
+        self.assertEqual(result["revision"]["reusedSceneIds"], ["intro", "end"])
+        self.assertEqual(result["generatedSceneIds"], ["intro", "detail", "end"])
+        self.assertEqual([s["id"] for s in result["scenes"]], ["intro", "detail", "end"])
+        self.assertEqual(result["voiceProfile"], original["voiceProfile"])
+        self.assertEqual(len(result["generation"]["attempts"]), 1)
+        revision_dir = service.job_dir(created["job_id"])
+        for number, scene_id in ((1, "intro"), (3, "end")):
+            actual = PCM.read((revision_dir / "chunks" / f"chunk_{number:03}.wav").read_bytes())
+            self.assertEqual(actual.data, expected[scene_id][0].data)
+        self.assertEqual((parent_dir / "result.zip").read_bytes(), parent_zip)
+        self.assertGreater(result["scenes"][2]["start"], original["scenes"][2]["start"])
+        self.assertEqual((await service.list_jobs())["total"], 2)
+
+        # A subsequent revision can reuse the first revision's reconstructed PCM.
+        self.calls.clear()
+        created2 = await service.regenerate(created["job_id"], "intro", NarrationScene(
+            text="새로운 첫째.", instruct="Bright."))
+        await service.tasks[created2["job_id"]]
+        self.assertEqual((await service.status(created2["job_id"]))["status"], "completed")
+        self.assertEqual([call["input"] for call in self.calls], ["새로운 첫째."])
+
+    async def test_revision_rejects_unaligned_source_and_mismatched_id(self):
+        from mlx_audio.narration_api import NarrationScene
+        async def speech(request):
+            return wav_for(request["input"]), "tts-id"
+        service, parent, _ = await self.run_job(speech, auto_align=False)
+        with self.assertRaises(HTTPException) as caught:
+            await service.regenerate(parent["job_id"], "scene_001", NarrationScene(text="변경."))
+        self.assertEqual(caught.exception.status_code, 409)
+        service, parent, _ = await self.run_job(speech, auto_align=True)
+        with self.assertRaises(HTTPException) as caught:
+            await service.regenerate(parent["job_id"], "scene_001", NarrationScene(id="different", text="변경."))
+        self.assertEqual(caught.exception.status_code, 422)
+
     async def test_retry_only_failed_group(self):
         async def speech(request):
             self.calls.append(request)
