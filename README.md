@@ -35,6 +35,7 @@
 
 이 포크는 기존 MLX-Audio 기능에 한국어 TTS Studio, 대본 자동 분할, EOS 검증,
 Voice Profile, 장면별 Instruct, 내레이션 Job API, SRT 및 장면별 WAV 내보내기, Codex용 CLI를 추가합니다.
+신규 웹 내레이션 스튜디오(/narration)는 Codex와 서버 프로필·작업 이력을 공유하고 장면별 연출, 미리 듣기 및 개별 장면 수정본 생성을 지원합니다. 기존 /text-to-speech 기능은 유지합니다.
 
 - [기획서 · 시스템 설계 및 로드맵](docs/narration/PLAN.md)
 - [Codex 제작 실행 지침 · 장면별 연출 및 JSON 요청](docs/narration/CODEX.md)
