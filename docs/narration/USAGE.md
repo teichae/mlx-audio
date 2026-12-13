@@ -2,7 +2,7 @@
 
 [기획서](PLAN.md) · [음성 프로필 카탈로그](VOICE-PROFILES.md) · [웹 UI 사용법](../../mlx_audio/ui/TTS-STUDIO.md)
 
-이 문서는 개인용 MLX-Audio 포크의 서버 내레이션 기능을 기준으로 한다. 기존 웹 UI는 독립적인 생성/정렬 및 IndexedDB 이력 경로를 사용하므로 서버 작업 목록과 자동 동기화되지 않는다. Codex는 같은 Mac에서 실행하고 루프백 네트워크 접근 권한이 있어야 한다. 별도 MCP 서버는 필요하지 않다.
+이 문서는 개인용 MLX-Audio 포크의 서버 내레이션 기능을 기준으로 한다. 신규 웹 내레이션 스튜디오(/narration)는 Codex와 동일한 서버 API와 작업 이력을 사용한다. 기존 텍스트 음성 변환(/text-to-speech)의 IndexedDB 이력은 별도 유지한다. Codex는 같은 Mac에서 실행하고 루프백 네트워크 접근 권한이 있어야 한다. 별도 MCP 서버는 필요하지 않다.
 
 ## 1. 설치 및 시작
 
@@ -16,7 +16,7 @@ uv run --extra tts --extra server --extra stt --with soynlp \
   2>&1 | tee tts-debug.log
 ```
 
-첫 모델 사용 시 다운로드가 발생할 수 있다. 한국어 Forced Aligner에는 soynlp가 필요하다. 포트 8000을 이미 사용 중이라면 기존 백엔드를 정상 종료한 뒤 재시작한다. 이번 API 사용에 프론트엔드 빌드는 필요하지 않다.
+첫 모델 사용 시 다운로드가 발생할 수 있다. 한국어 Forced Aligner에는 soynlp가 필요하다. 포트 8000을 이미 사용 중이라면 기존 백엔드를 정상 종료한 뒤 재시작한다. CLI/API만 사용한다면 프론트엔드 빌드는 필요하지 않다. 신규 웹 화면은 아래 빌드가 필요하다.
 
 별도 터미널에서 연결 확인:
 
@@ -28,6 +28,29 @@ curl -fsS http://127.0.0.1:8000/v1/audio/voice-profiles/gaming-sohee \
 ```
 
 Swagger: [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+
+### 웹 내레이션 스튜디오
+
+별도 터미널에서 프론트엔드를 시작한다.
+
+```bash
+cd ~/mlx-audio/mlx_audio/ui
+npm install
+npm run build
+npm run start
+```
+
+[http://localhost:3000/narration](http://localhost:3000/narration) 또는 왼쪽 내레이션 스튜디오 메뉴에서 사용한다.
+
+1. 서버 음성 프로필을 선택한다. 기존 프로필을 복제해 JSON 설정을 수정하고 새 이름으로 저장할 수 있다.
+2. 일반 대본 또는 장면별 연출을 선택한다. 장면 ID, 대본, Instruct, append/replace를 편집하고 드래그 또는 위/아래 버튼으로 순서를 변경한다.
+3. Codex의 전체 요청 JSON 또는 scenes 배열을 가져온다. JSON 저장은 API에 전달할 요청 형식이다. 전체 요청 JSON은 서버 기본값을 따르고 배열만 가져오면 현재 편집기의 작업 옵션을 유지한다.
+4. 장면 미리 듣기는 해당 장면만 별도 오디오 Job으로 등록한다(자동 정렬/자막/무음 축소 없음). 전체 대본을 변경하지 않는다.
+5. 내레이션 생성 후 상태 및 이력을 확인한다. 이력은 5초마다 갱신하며 선택한 실행 중 작업은 1.5초 간격으로 조회한다. Codex에서 실행한 작업도 같은 목록에 표시된다.
+6. 완료 결과의 전체 음성·장면 WAV를 청취하고 ZIP/SRT/JSON을 다운로드한다. 기존 요청을 편집기로 불러와 새 작업을 만들 수 있다. 이 경우 현재 서버의 이름 기반 프로필이 적용된다.
+7. 완료 및 정렬된 결과에서 특정 장면 재생성을 선택하면 원본 프로필 스냅샷과 다른 장면의 PCM/정렬 시간을 유지하면서 해당 장면만 다시 추론하여 새로운 수정본을 만든다. 원본은 그대로 남는다.
+
+기존 /text-to-speech에서는 기존 참조 음성, 모델별 옵션, 브라우저 이력을 계속 사용한다. 서버 내레이션 스튜디오의 이력은 브라우저 IndexedDB 이력과 별개다.
 
 ## 2. 대본 작성 규칙
 
@@ -115,7 +138,10 @@ python3 ~/mlx-audio/scripts/narration_client.py \
 | GET | /v1/audio/voice-profiles/{name} | 200, 프로필 |
 | POST | /v1/audio/voice-profiles | 201, 신규 프로필 |
 | POST | /v1/audio/narrations | 202, Job ID 및 URL |
+| GET | /v1/audio/narrations?limit=30&offset=0 | 200, 최신순 작업 목록 및 전체 수 |
 | GET | /v1/audio/narrations/{job_id} | 200, 진행 상태 |
+| GET | /v1/audio/narrations/{job_id}/request | 200, 요청 및 프로필 스냅샷 |
+| POST | /v1/audio/narrations/{job_id}/scenes/{scene_id}/regenerate | 202, 새 수정본 Job |
 | GET | /v1/audio/narrations/{job_id}/result | 200, 결과 JSON |
 | GET | /v1/audio/narrations/{job_id}/download | 200, ZIP |
 | GET | /v1/audio/narrations/{job_id}/files/{name} | 200, 개별 파일 |
@@ -278,6 +304,20 @@ curl -fsS "$BASE/v1/audio/narrations/$JOB_ID/files/narration.wav" -o narration.w
 
 재시도는 토큰 상한 실패에 한정된다. 첫 재시도는 시드를 +1, 두 번째 이후는 추가 시드 변경과 temperature 최소 0.7, repetition_penalty 최소 1.05를 적용한다. 프로필 temperature가 0.95라면 하향하지 않는다. 여러 장면 그룹이 계속 실패하면 각 장면을 한 줄씩 생성한다(재시도 0회면 fallback도 비활성화). 실제 파라미터는 attempts.json과 narration.json에 기록된다. EOS를 강제 삽입하지 않는다.
 
+### 4.4 개별 장면 재생성 및 수정본
+
+원본 Job이 completed 상태이고 완전한 장면 ID, Forced Alignment, original.wav를 가지고 있어야 한다. 미완료·정렬 없는 작업, 장면 ID가 없는 구형 결과는 HTTP 409, 존재하지 않는 장면은 404다. 원본 요청 및 프로필 스냅샷을 재사용하고 전체 Job을 단일 장면 그룹으로 재구성한다. 수정할 장면 ID를 경로에 넣고 새 대본과 Instruct를 전달한다.
+
+```bash
+curl -fsS -X POST "http://127.0.0.1:8000/v1/audio/narrations/$JOB_ID/scenes/discount/regenerate" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"id":"discount","text":"현재 팔십 퍼센트 할인 중입니다.","instruct":"Clear and confident, emphasizing the percentage.","instruct_mode":"append"}'
+```
+
+id는 생략할 수 있지만 입력하면 경로의 ID와 같아야 한다. 반환된 새 job_id로 기존 조회/다운로드 API 또는 CLI --job-id를 사용한다. 다른 장면의 원본 PCM과 기존 정렬을 재사용하고 수정 장면만 추론/정렬한다. 원본 청크의 장면 경계는 정렬된 발화 간 중간점을 PCM 프레임으로 환산한다. 기존 장면의 발화는 재추론하지 않지만 경계와 무음 축소는 다시 계산되므로 최종 장면 WAV 길이/바이트가 반드시 동일하다고 보장하지 않는다.
+
+수정본의 status에는 parent_job_id, regenerated_scene_id, 재사용 진행 수 reused_scenes가 기록된다. 결과 revision에는 parentJobId, sceneId, reusedSceneIds가 기록되며 재사용한 chunk에는 reusedFrom이 포함된다. attempts는 실제 새 추론 시도만 기록하고 generatedSceneIds에는 재사용 성공 장면도 포함된다. 원본 Job 및 결과 ZIP은 덮어쓰지 않는다. 원본 옵션의 자막/장면 WAV 내보내기 설정을 유지한다.
+
 ## 5. 결과물 및 Final Cut Pro 활용
 
 | 파일 | 사용 목적 |
@@ -335,6 +375,7 @@ Final Cut Pro에서는 narration.wav와 narration.srt를 함께 사용하거나 
 - 전체 요청 JSON을 --request-file로 전달한다. 이 모드에서 생성 옵션 CLI 플래그를 중복 지정하지 않는다.
 - Job ID, 완료 상태, 정렬 상태, 장면 ID와 결과 파일을 확인하고 청취 검수한다.
 - 실제 음성 시간축에 맞춰 영상 소스를 배치하며 부분 결과 및 임의 타임스탬프를 사용하지 않는다.
+- 웹 내레이션 스튜디오에서 Codex 작업을 청취 검수하고 필요한 장면만 새 수정본으로 재생성할 수 있다. 편집 시에는 승인된 최신 수정본 Job의 전체 타임라인을 사용한다.
 
 해당 영상 프로젝트의 AGENTS.md에 CODEX.md 참조 규칙을 추가한다. MLX-Audio 저장소의 기존 사용법이나 다른 프로젝트의 운영 규칙을 덮어쓰지 않는다.
 
