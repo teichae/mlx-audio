@@ -67,6 +67,7 @@ Codex는 대본과 음성 연출을 담당하되 모델의 샘플링 값이나 �
 ```mermaid
 flowchart TD
     A[Codex: 콘텐츠 조사 / 장면 JSON / 음성 연출] --> B[CLI 또는 REST API]
+    W[웹 내레이션 스튜디오] --> C
     B --> C[Voice Profile + Voice Direction + Narration Job]
     C --> D[동일 최종 지시 기준 그룹화 및 순차 생성]
     D --> E[기존 MLX Inference Broker / Qwen3-TTS]
@@ -77,7 +78,9 @@ flowchart TD
     G --> I[Forced Alignment / 프레임 기준 시간축]
     I --> J[무음 축소 및 WAV 병합]
     J --> K[WAV / SRT / JSON / ZIP]
-    K --> L[Codex: 영상 편집 준비]
+    K --> R[공통 서버 이력 / 청취 검수]
+    R --> W
+    R --> L[Codex: 영상 편집 준비]
     L -. 향후 .-> M[Final Cut Pro / FCPXML]
 ```
 
@@ -90,7 +93,8 @@ flowchart TD
 | 모델 연동 | [server.py](../../mlx_audio/server.py) | 기존 TTS/STT 스키마 및 브로커 재사용 |
 | 작업 실행 | [narration_client.py](../../scripts/narration_client.py) | Job 등록, 폴링, ZIP 다운로드 |
 | 회귀 테스트 | [test_narration_service.py](../../tests/test_narration_service.py) | 모의 추론 및 CPU-only 처리 검증 |
-| 기존 웹 UI | [TTS Studio](../../mlx_audio/ui/TTS-STUDIO.md) | 독립적인 브라우저 이력 및 생성 기능 |
+| 기존 웹 UI | [TTS Studio](../../mlx_audio/ui/TTS-STUDIO.md) | 기존 모델/참조 음성/브라우저 이력 기능 |
+| 신규 웹 UI | [내레이션 스튜디오](../../mlx_audio/ui/app/narration/page.tsx) | 서버 프로필, 장면 편집, JSON, 작업 이력 및 수정본 검수 |
 
 ## 5. 기능 요구사항과 현재 상태
 
@@ -103,7 +107,7 @@ flowchart TD
 | FR-16 | script 또는 scenes 입력, 장면 ID 및 장면별 Instruct | 구현 |
 | FR-17 | 동일 최종 지시를 가진 인접 장면만 그룹화, 결과 ID/지시 보존 | 구현 |
 | FR-18 | JSON 대본 CLI 및 기본 화자 프로필 6종 | 구현 |
-| FR-19 | 개별 장면 재생성 및 기존 타임라인 재구성 | 미구현 |
+| FR-19 | 개별 장면 재생성 및 새 버전 WAV/SRT 재구성, 원본 보존 | 구현 |
 | FR-05 | EOS 검증, 토큰 상한, 정상 WAV 검증 | 구현 |
 | FR-06 | 실패한 분할만 시드 변경 재시도, 한 줄 fallback | 구현 |
 | FR-07 | 분할별 정렬, 정확한 PCM 프레임 오프셋 기록 | 구현 |
@@ -111,7 +115,7 @@ flowchart TD
 | FR-09 | WAV/SRT/JSON/장면 WAV/ZIP 제공 | 구현 |
 | FR-10 | 작업 및 프로필 디스크 저장 | 구현 |
 | FR-11 | Codex용 CLI 및 결과 상태별 종료 코드 | 구현 |
-| FR-12 | UI의 서버 Job 및 프로필 관리 기능 | 미구현 |
+| FR-12 | UI의 서버 Job 및 프로필 관리 기능 | 구현 |
 | FR-13 | 통합 Job에서 참조 음성 복제 | 미구현 (기존 clone API만 지원) |
 | FR-14 | ASR 기반 실제 발화 검증 | 미구현 |
 | FR-15 | FCPXML 및 영상 편집 자동화 | 미구현 |
@@ -123,7 +127,8 @@ flowchart TD
 - 최초 생성은 프로필의 시드와 샘플링 설정을 사용한다. 재시도에서 사용한 실제 요청도 기록한다.
 - Voice Profile은 화자와 기본 스타일, Voice Direction은 장면별 연출을 담당한다. 기존 콘텐츠별 프로필은 호환성을 위해 유지한다.
 - scenes 입력은 장면 ID를 관리하며 지시가 다르면 분할을 분리한다. append 또는 replace로 기본 Instruct를 조합한다. 기존 script 입력도 유지한다.
-- 개별 장면 재생성 및 기존 Job의 교체/재병합, 웹 UI 장면 편집은 후속 개발이다. 현재는 새 Job 단위 생성만 지원한다.
+- 웹 내레이션 스튜디오(/narration)는 Codex와 동일한 서버 Job API를 사용한다. 기존 /text-to-speech와 브라우저 IndexedDB는 별도 유지한다.
+- 완료 및 정렬된 원본 Job은 장면 하나를 지정해 새 수정본 Job으로 재생성할 수 있다. 다른 장면은 원본 WAV의 PCM과 정렬 시간을 재사용하고 전체 시간축·SRT·장면 WAV를 다시 계산한다. 원본 Job은 덮어쓰지 않는다. 구형 결과에 장면 ID가 없거나 정렬되지 않은 경우 재생성을 거절한다.
 - 기본 프로필 모델은 Qwen3-TTS 12Hz 1.7B CustomVoice 8bit, 언어는 한국어다. 원본 샘플레이트를 유지하며 현재 Qwen은 24kHz다.
 - 분할당 최대 3,750토큰, 작업당 최대 120장면·16,000자·생성 음성 30분, 활성 작업 최대 4개(실행 1개 포함).
 - 작업 상태는 queued, running, completed, partial, failed, interrupted다. completed 및 결과의 complete=true를 모두 확인해야 전체 대본이 완성된 것으로 간주한다.
@@ -155,11 +160,11 @@ flowchart TD
 | 1. TTS 기반 | 기존 UI, 분할 및 EOS 안정화 | 기본 프로필의 정상 생성 확인 |
 | 2. 서버 MVP | 통합 Job API, 음성 프로필, CLI | 실기 API/CLI 테스트 및 ZIP 검증 |
 | 3. 콘텐츠 POC | 게임 숏폼·롱폼의 장면별 연출 JSON → WAV/SRT → 수동 편집 | 실제 영상에서 음성 및 자막 싱크 검수 |
-| 4. 운영 편의 | UI 프로필 선택/저장, 서버 작업 이력, 보존 정책 | UI와 Codex 동일 API 경로 사용 |
+| 4. 운영 편의 | UI 프로필 선택/저장, 서버 작업 이력, 개별 장면 수정본 | 코드 구현, 실제 UI/API 검증 및 보존 정책은 남음 |
 | 5. 편집 자동화 | 장면 매핑, FCPXML, 필요시 48kHz 변환 정책 | Final Cut Pro에서 정상 임포트 및 타임라인 검증 |
-| 6. 품질 강화 | ASR 대본 검증, 부분 재생성/재개, 음색 일관성 평가 | 발화 오류 감지와 재처리 검증 |
+| 6. 품질 강화 | ASR 대본 검증, 중단 Job 재개, 음색 일관성 평가 | 발화 오류 감지와 재처리 검증 |
 
-2단계의 코드 구현은 완료했지만 실제 Mac의 통합 수용 테스트는 남아 있다. 3~6단계는 향후 기획이며 일정 확정이나 구현 완료를 의미하지 않는다.
+2단계와 4단계의 주요 코드 구현은 완료했지만 실제 Mac에서 UI/통합 API/수정본 수용 테스트는 남아 있다. 3, 5, 6단계는 향후 기획이며 일정 확정이나 구현 완료를 의미하지 않는다.
 
 ## 9. 주요 위험과 대응
 
